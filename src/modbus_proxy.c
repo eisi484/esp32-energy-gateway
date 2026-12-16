@@ -725,12 +725,13 @@ static int fetch_block_upstream(uint8_t uid, uint8_t fc, uint16_t start, uint16_
 
 /**
  * @brief Find a valid cache slot that covers [start .. start+count-1].
- *        Prefers an exact match; otherwise returns the freshest superset slot.
+ *        Selects the slot with the newest last_update_ms; ties prefer exact match.
  */
 static int cache_find_containing_slot(uint8_t uid, uint8_t fc, uint16_t start, uint16_t count)
 {
     int best_slot = -1;
     int64_t best_time = -1;
+    bool best_exact = false;
     uint32_t req_end = (uint32_t)start + (uint32_t)count;
 
     for (int i = 0; i < MAX_CACHE_ENTRIES; i++) {
@@ -739,12 +740,12 @@ static int cache_find_containing_slot(uint8_t uid, uint8_t fc, uint16_t start, u
         uint32_t ce_start = (uint32_t)s_cache[i].start_addr;
         uint32_t ce_end   = ce_start + (uint32_t)s_cache[i].count;
         if (ce_start <= (uint32_t)start && ce_end >= req_end) {
-            if (ce_start == (uint32_t)start && s_cache[i].count == count) {
-                return i; /* Exact match wins immediately */
-            }
-            if (s_cache[i].last_update_ms > best_time) {
-                best_time = s_cache[i].last_update_ms;
-                best_slot = i;
+            bool is_exact = (ce_start == (uint32_t)start && s_cache[i].count == count);
+            int64_t t = s_cache[i].last_update_ms;
+            if (best_slot < 0 || t > best_time || (t == best_time && is_exact && !best_exact)) {
+                best_time  = t;
+                best_slot  = i;
+                best_exact = is_exact;
             }
         }
     }
