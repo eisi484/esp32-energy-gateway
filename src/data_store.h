@@ -84,6 +84,7 @@ typedef struct {
     bool     eth_connected;
     char     eth_ip[20];
     uint32_t http_rejected_count;
+    uint32_t http_purged_count;
 } gateway_data_t;
 
 /** Global data store, access only under g_data_mutex */

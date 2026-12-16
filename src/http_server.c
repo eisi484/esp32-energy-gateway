@@ -54,6 +54,57 @@
 
 static httpd_handle_t s_httpd_server = NULL;
 
+#define HTTP_SESS_MAX 16
+typedef struct {
+    int     fd;
+    int64_t last_active_ms;
+} http_sess_entry_t;
+
+static http_sess_entry_t s_http_sessions[HTTP_SESS_MAX];
+
+static esp_err_t http_open_cb(httpd_handle_t hd, int sockfd)
+{
+    (void)hd;
+    int64_t now_ms = esp_timer_get_time() / 1000LL;
+    for (int i = 0; i < HTTP_SESS_MAX; i++) {
+        if (s_http_sessions[i].fd < 0 || s_http_sessions[i].fd == sockfd) {
+            s_http_sessions[i].fd = sockfd;
+            s_http_sessions[i].last_active_ms = now_ms;
+            return ESP_OK;
+        }
+    }
+    ESP_LOGW(TAG, "Rejecting HTTP socket %d: session table full", sockfd);
+    if (DATA_LOCK()) {
+        g_data.http_rejected_count++;
+        DATA_UNLOCK();
+    }
+    return ESP_FAIL;
+}
+
+static void http_close_cb(httpd_handle_t hd, int sockfd)
+{
+    (void)hd;
+    for (int i = 0; i < HTTP_SESS_MAX; i++) {
+        if (s_http_sessions[i].fd == sockfd) {
+            s_http_sessions[i].fd = -1;
+            s_http_sessions[i].last_active_ms = 0;
+        }
+    }
+    close(sockfd);
+}
+
+static void http_sess_touch(httpd_req_t *req)
+{
+    int fd = httpd_req_to_sockfd(req);
+    int64_t now_ms = esp_timer_get_time() / 1000LL;
+    for (int i = 0; i < HTTP_SESS_MAX; i++) {
+        if (s_http_sessions[i].fd == fd) {
+            s_http_sessions[i].last_active_ms = now_ms;
+            return;
+        }
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /*  Reboot timer                                                        */
 /* ------------------------------------------------------------------ */
@@ -460,6 +511,7 @@ static const char HTML_STATIC_FOOT[] =
 
 static esp_err_t handler_root_get(httpd_req_t *req)
 {
+    http_sess_touch(req);
     httpd_resp_set_status(req, "302 Found");
     httpd_resp_set_hdr(req, "Location", "/config");
     httpd_resp_send(req, NULL, 0);
@@ -468,6 +520,7 @@ static esp_err_t handler_root_get(httpd_req_t *req)
 
 static esp_err_t handler_config_get(httpd_req_t *req)
 {
+    http_sess_touch(req);
     if (!check_auth(req)) return send_unauthorized(req);
 
     httpd_resp_set_type(req, "text/html; charset=utf-8");
@@ -586,6 +639,7 @@ static esp_err_t handler_config_get(httpd_req_t *req)
 
 static esp_err_t handler_config_post(httpd_req_t *req)
 {
+    http_sess_touch(req);
     if (!check_auth(req)) return send_unauthorized(req);
     if (!check_csrf(req)) return send_forbidden(req, "CSRF validation failed");
 
@@ -722,6 +776,7 @@ static esp_err_t handler_config_post(httpd_req_t *req)
 
 static esp_err_t handler_update_post(httpd_req_t *req)
 {
+    http_sess_touch(req);
     if (!check_auth(req)) return send_unauthorized(req);
     if (!check_csrf(req)) return send_forbidden(req, "CSRF check failed");
 
@@ -811,6 +866,7 @@ static esp_err_t handler_update_post(httpd_req_t *req)
 
 static esp_err_t handler_api_status_get(httpd_req_t *req)
 {
+    http_sess_touch(req);
     int64_t now_ms = esp_timer_get_time() / 1000LL;
 
     shelly_data_snapshot_t snap;
@@ -823,7 +879,7 @@ static esp_err_t handler_api_status_get(httpd_req_t *req)
     char mb_err[64] = {0};
     uint8_t mb_clients = 0;
     uint32_t mb_hits = 0, mb_misses = 0, mb_rejected = 0;
-    uint32_t http_rejected = 0;
+    uint32_t http_rejected = 0, http_purged = 0;
     uint32_t udp_rx = 0, udp_tx = 0, udp_ct = 0, udp_rpc = 0;
     char udp_cli[32] = {0}, udp_proto[16] = {0};
     int64_t udp_age = -1;
@@ -846,6 +902,7 @@ static esp_err_t handler_api_status_get(httpd_req_t *req)
         mb_misses = g_data.mb_cache_misses;
         mb_rejected = g_data.mb_rejected_count;
         http_rejected = g_data.http_rejected_count;
+        http_purged = g_data.http_purged_count;
 
         udp_rx  = g_data.udp_rx_count;
         udp_tx  = g_data.udp_tx_count;
@@ -918,7 +975,7 @@ static esp_err_t handler_api_status_get(httpd_req_t *req)
     int len = snprintf(buf, 4096,
         "{\"fw_version\":\"%s\",\"last_reset_reason\":\"%s\",\"reset_count\":%lu,"
         "\"eth\":%s,\"ip\":\"%s\","
-        "\"sockets_used\":%d,\"sockets_max\":%d,\"http_open\":%u,\"http_rejected\":%lu,"
+        "\"sockets_used\":%d,\"sockets_max\":%d,\"http_open\":%u,\"http_rejected\":%lu,\"http_purged\":%lu,"
         "\"src\":\"%s\",\"sh_ok\":%s,\"sh_err\":\"%s\",\"sh_age\":%lld,"
         "\"hi_en\":%s,\"hi_frames\":%lu,\"hi_crc\":%lu,\"hi_age\":%lld,"
         "\"mb_up\":%s,\"mb_err\":\"%s\",\"mb_clients\":%u,\"mb_hits\":%lu,\"mb_misses\":%lu,\"mb_rejected\":%lu,"
@@ -927,10 +984,11 @@ static esp_err_t handler_api_status_get(httpd_req_t *req)
         "\"udp_cli\":\"%s\",\"udp_proto\":\"%s\",\"udp_age\":%lld,"
         "\"mq_clients\":%u,\"mq_msgs\":%lu,\"mq_cli\":\"%s\",\"mq_age\":%lld,"
         "\"stack_min_free\":%s,"
-        "\"heap\":%lu,\"uptime\":%lu}",
+        "\"heap\":%lu,\"min_free_heap\":%lu,\"uptime\":%lu}",
         FW_VERSION, rst_str, (unsigned long)g_reset_count,
         eth_connected ? "true" : "false", eth_ip,
-        sockets_used, CONFIG_LWIP_MAX_SOCKETS, (unsigned)http_open, (unsigned long)http_rejected,
+        sockets_used, CONFIG_LWIP_MAX_SOCKETS, (unsigned)http_open,
+        (unsigned long)http_rejected, (unsigned long)http_purged,
         src_str,
         sh_ok ? "true" : "false", sh_err, (long long)sh_age,
         g_cfg.hichi_enabled ? "true" : "false",
@@ -943,6 +1001,7 @@ static esp_err_t handler_api_status_get(httpd_req_t *req)
         mq_clients, (unsigned long)mq_msgs, mq_cli, (long long)mq_age,
         stack_json,
         (unsigned long)esp_get_free_heap_size(),
+        (unsigned long)esp_get_minimum_free_heap_size(),
         (unsigned long)(now_ms / 1000LL)
     );
     if (len >= 4096) len = 4095;
@@ -958,6 +1017,7 @@ static esp_err_t handler_api_status_get(httpd_req_t *req)
 
 static esp_err_t handler_api_config_get(httpd_req_t *req)
 {
+    http_sess_touch(req);
     if (!check_auth(req)) return send_unauthorized(req);
 
     cJSON *root = cJSON_CreateObject();
@@ -1014,6 +1074,7 @@ static esp_err_t handler_api_config_get(httpd_req_t *req)
 
 static esp_err_t handler_api_writes_get(httpd_req_t *req)
 {
+    http_sess_touch(req);
     char *buf = malloc(2048);
     if (!buf) {
         httpd_resp_send_500(req);
@@ -1028,6 +1089,7 @@ static esp_err_t handler_api_writes_get(httpd_req_t *req)
 
 static esp_err_t handler_api_reset_post(httpd_req_t *req)
 {
+    http_sess_touch(req);
     if (!check_auth(req)) return send_unauthorized(req);
     if (!check_csrf(req)) return send_forbidden(req, "CSRF check failed");
 
@@ -1044,6 +1106,7 @@ static esp_err_t handler_api_reset_post(httpd_req_t *req)
 
 static esp_err_t handler_shelly_device_info_get(httpd_req_t *req)
 {
+    http_sess_touch(req);
     char mac[13], dev_id[32];
     get_device_identity(mac, sizeof(mac), dev_id, sizeof(dev_id));
 
@@ -1062,6 +1125,7 @@ static esp_err_t handler_shelly_device_info_get(httpd_req_t *req)
 
 static esp_err_t handler_em_get_config_get(httpd_req_t *req)
 {
+    http_sess_touch(req);
     static const char resp[] =
         "{\"id\":0,\"name\":null,\"blink_mode_selector\":\"all\","
         "\"phase_selector\":\"all\",\"monitor_phase_sequence\":true,"
@@ -1074,6 +1138,7 @@ static esp_err_t handler_em_get_config_get(httpd_req_t *req)
 
 static esp_err_t handler_em_get_ct_types_get(httpd_req_t *req)
 {
+    http_sess_touch(req);
     static const char resp[] = "[\"120A\",\"400A\",\"50A\"]";
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
@@ -1082,6 +1147,7 @@ static esp_err_t handler_em_get_ct_types_get(httpd_req_t *req)
 
 static esp_err_t handler_shelly_get_config_get(httpd_req_t *req)
 {
+    http_sess_touch(req);
     static const char resp[] =
         "{\"em:0\":{\"id\":0,\"name\":null,\"blink_mode_selector\":\"all\","
         "\"phase_selector\":\"all\",\"monitor_phase_sequence\":true,"
@@ -1096,6 +1162,7 @@ static esp_err_t handler_shelly_get_config_get(httpd_req_t *req)
 
 static esp_err_t handler_em_get_status_get(httpd_req_t *req)
 {
+    http_sess_touch(req);
     shelly_data_snapshot_t snap;
     if (!data_store_get_shelly_snapshot(&snap) || !snap.shelly_valid) {
         httpd_resp_set_status(req, "503 Service Unavailable");
@@ -1148,6 +1215,7 @@ static esp_err_t handler_em_get_status_get(httpd_req_t *req)
 
 static esp_err_t handler_emdata_get_status_get(httpd_req_t *req)
 {
+    http_sess_touch(req);
     shelly_data_snapshot_t snap;
     if (!data_store_get_shelly_snapshot(&snap) || !snap.shelly_valid) {
         httpd_resp_set_status(req, "503 Service Unavailable");
@@ -1184,6 +1252,7 @@ static esp_err_t handler_emdata_get_status_get(httpd_req_t *req)
 
 static esp_err_t handler_shelly_get_status_get(httpd_req_t *req)
 {
+    http_sess_touch(req);
     shelly_data_snapshot_t snap;
     if (!data_store_get_shelly_snapshot(&snap) || !snap.shelly_valid) {
         httpd_resp_set_status(req, "503 Service Unavailable");
@@ -1253,6 +1322,7 @@ static esp_err_t handler_shelly_get_status_get(httpd_req_t *req)
 
 static esp_err_t handler_gen1_status_get(httpd_req_t *req)
 {
+    http_sess_touch(req);
     shelly_data_snapshot_t snap;
     int64_t now_ms = esp_timer_get_time() / 1000LL;
     bool fresh = data_store_get_shelly_snapshot(&snap) && snap.shelly_valid &&
@@ -1305,6 +1375,7 @@ static esp_err_t handler_gen1_status_get(httpd_req_t *req)
 
 static esp_err_t handler_gen1_emeter_get(httpd_req_t *req)
 {
+    http_sess_touch(req);
     int idx = -1;
     if (strcmp(req->uri, "/emeter/0") == 0) idx = 0;
     else if (strcmp(req->uri, "/emeter/1") == 0) idx = 1;
@@ -1353,6 +1424,7 @@ static esp_err_t handler_gen1_emeter_get(httpd_req_t *req)
 
 static esp_err_t handler_gen1_settings_get(httpd_req_t *req)
 {
+    http_sess_touch(req);
     char mac[13], dev_id[32];
     get_device_identity(mac, sizeof(mac), dev_id, sizeof(dev_id));
 
@@ -1369,6 +1441,7 @@ static esp_err_t handler_gen1_settings_get(httpd_req_t *req)
 
 static esp_err_t handler_rpc_post(httpd_req_t *req)
 {
+    http_sess_touch(req);
     int total_len = req->content_len;
     if (total_len <= 0 || total_len > 1024) {
         httpd_resp_send_500(req);
@@ -1556,13 +1629,49 @@ static void httpd_wdt_feed_work(void *arg)
     (void)arg;
     esp_task_wdt_reset();
 
-    /* Keep Web-UI reserve free: if > 8 HTTP sockets are open, close oldest idle */
-    if (s_httpd_server) {
-        int fds[16];
-        size_t cnt = 16;
-        if (httpd_get_client_list(s_httpd_server, &cnt, fds) == ESP_OK && cnt > 8) {
-            httpd_sess_trigger_close(s_httpd_server, fds[0]);
+    if (!s_httpd_server) return;
+
+    int64_t now_ms = esp_timer_get_time() / 1000LL;
+    uint32_t purged = 0;
+
+    /* 1. Idle Keep-Alive purge: close any session idle > 5s */
+    for (int i = 0; i < HTTP_SESS_MAX; i++) {
+        int fd = s_http_sessions[i].fd;
+        if (fd >= 0 && (now_ms - s_http_sessions[i].last_active_ms) > 5000LL) {
+            ESP_LOGD(TAG, "Purging idle HTTP session fd=%d (>5s)", fd);
+            httpd_sess_trigger_close(s_httpd_server, fd);
+            s_http_sessions[i].fd = -1;
+            s_http_sessions[i].last_active_ms = 0;
+            purged++;
         }
+    }
+
+    /* 2. Reserve purge: if > 8 sessions remain, close oldest only if > 2s idle */
+    int active_cnt = 0;
+    int oldest_idx = -1;
+    int64_t oldest_ms = INT64_MAX;
+    for (int i = 0; i < HTTP_SESS_MAX; i++) {
+        if (s_http_sessions[i].fd >= 0) {
+            active_cnt++;
+            if (s_http_sessions[i].last_active_ms < oldest_ms) {
+                oldest_ms = s_http_sessions[i].last_active_ms;
+                oldest_idx = i;
+            }
+        }
+    }
+    if (active_cnt > 8 && oldest_idx >= 0 && (now_ms - oldest_ms) > 2000LL) {
+        int fd = s_http_sessions[oldest_idx].fd;
+        ESP_LOGW(TAG, "Reserve purge HTTP session fd=%d (idle %lld ms)",
+                 fd, (long long)(now_ms - oldest_ms));
+        httpd_sess_trigger_close(s_httpd_server, fd);
+        s_http_sessions[oldest_idx].fd = -1;
+        s_http_sessions[oldest_idx].last_active_ms = 0;
+        purged++;
+    }
+
+    if (purged > 0 && DATA_LOCK()) {
+        g_data.http_purged_count += purged;
+        DATA_UNLOCK();
     }
 }
 
@@ -1579,6 +1688,11 @@ esp_err_t http_server_start(void)
     httpd_handle_t server = NULL;
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
 
+    for (int i = 0; i < HTTP_SESS_MAX; i++) {
+        s_http_sessions[i].fd = -1;
+        s_http_sessions[i].last_active_ms = 0;
+    }
+
     /* Sockets & LRU purge: auto-close idle keep-alive connections */
     config.max_open_sockets = 12;
     config.lru_purge_enable = true;
@@ -1587,6 +1701,8 @@ esp_err_t http_server_start(void)
     config.max_uri_handlers = 28;
     config.stack_size = 10240;
     config.uri_match_fn = httpd_uri_match_wildcard;
+    config.open_fn = http_open_cb;
+    config.close_fn = http_close_cb;
 
     esp_err_t ret = httpd_start(&server, &config);
     if (ret != ESP_OK) {

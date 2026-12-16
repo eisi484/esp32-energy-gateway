@@ -172,6 +172,7 @@ def main():
     # 4 parallel Keep-Alive HTTP connections (like evcc shelly-3em)
     ka_paths = ["/status", "/emeter/0", "/emeter/1", "/emeter/2"]
     ka_conns = [http.client.HTTPConnection(args.host, 80, timeout=10) for _ in ka_paths]
+    ka_reconnects = [0, 0, 0, 0]
 
     # 2 persistent Modbus clients
     s_c1 = socket.create_connection((args.host, 502), timeout=10)
@@ -182,6 +183,9 @@ def main():
     end_t = time.time() + args.modbus_minutes * 60.0
     last_new_http_t = 0.0
     new_http_ok = 0
+    new_http_fail = 0
+    max_sockets_used = st_start.get("sockets_used", 0)
+    min_heap = st_start.get("min_free_heap", st_start.get("heap", 0))
     cycles = 0
     try:
         while time.time() < end_t:
@@ -193,6 +197,7 @@ def main():
                     resp.read()
                     assert resp.status == 200, f"Keep-Alive {path} returned {resp.status}"
                 except Exception:
+                    ka_reconnects[idx] += 1
                     conn.close()
                     ka_conns[idx] = http.client.HTTPConnection(args.host, 80, timeout=10)
                     ka_conns[idx].request("GET", path, headers={"Connection": "keep-alive"})
@@ -211,13 +216,21 @@ def main():
             # Every 5s: open a brand-new HTTP connection (like Web-UI)
             now_t = time.time()
             if now_t - last_new_http_t >= 5.0:
-                c_new = http.client.HTTPConnection(args.host, 80, timeout=10)
-                c_new.request("GET", "/api/status", headers={"Connection": "close"})
-                r_new = c_new.getresponse()
-                body_new = json.loads(r_new.read().decode("utf-8"))
-                c_new.close()
-                assert r_new.status == 200 and body_new.get("eth"), "New HTTP connection failed!"
-                new_http_ok += 1
+                try:
+                    c_new = http.client.HTTPConnection(args.host, 80, timeout=10)
+                    c_new.request("GET", "/api/status", headers={"Connection": "close"})
+                    r_new = c_new.getresponse()
+                    body_new = json.loads(r_new.read().decode("utf-8"))
+                    c_new.close()
+                    assert r_new.status == 200 and body_new.get("eth"), "New HTTP connection invalid status!"
+                    new_http_ok += 1
+                    max_sockets_used = max(max_sockets_used, body_new.get("sockets_used", 0))
+                    cur_min_heap = body_new.get("min_free_heap", body_new.get("heap", min_heap))
+                    if cur_min_heap > 0:
+                        min_heap = min(min_heap, cur_min_heap)
+                except Exception as exc:
+                    new_http_fail += 1
+                    raise RuntimeError(f"New HTTP connection failed at cycle {cycles}: {exc}") from exc
                 last_new_http_t = now_t
 
             cycles += 1
@@ -229,14 +242,26 @@ def main():
         s_c2.close()
 
     _, st_end = http_req(base_url, "/api/status")
+    max_sockets_used = max(max_sockets_used, st_end.get("sockets_used", 0))
+    cur_min_heap = st_end.get("min_free_heap", st_end.get("heap", min_heap))
+    if cur_min_heap > 0:
+        min_heap = min(min_heap, cur_min_heap)
+
     assert st_end["reset_count"] == rst_before, \
         f"Device rebooted during load test! reset_count {rst_before} -> {st_end['reset_count']}"
     assert st_end["uptime"] >= uptime_before, "Uptime went backwards"
     assert st_end["mb_hits"] > st_start["mb_hits"], "Expected mb_hits to increase"
-    print(f"   OK: {cycles} cycles, {new_http_ok} new HTTP conns ok, "
-          f"sockets={st_end.get('sockets_used')}/{st_end.get('sockets_max')}, "
-          f"http_open={st_end.get('http_open')}, "
-          f"rejected(http={st_end.get('http_rejected')}, mb={st_end.get('mb_rejected')})")
+
+    max_allowed_reconn = max(1, int(args.modbus_minutes))
+    for idx, rc in enumerate(ka_reconnects):
+        assert rc <= max_allowed_reconn, \
+            f"Keep-Alive conn {ka_paths[idx]} reconnected {rc} times (> {max_allowed_reconn}, >1/min)"
+
+    print(f"   OK: cycles={cycles}, new_http(ok={new_http_ok}, fail={new_http_fail}), "
+          f"ka_reconnects={ka_reconnects}, sockets_max_used={max_sockets_used}/{st_end.get('sockets_max')}, "
+          f"heap_min={min_heap}, reset_count={rst_before}->{st_end['reset_count']}, "
+          f"http_rejected={st_end.get('http_rejected')}, http_purged={st_end.get('http_purged')}, "
+          f"mb_rejected={st_end.get('mb_rejected')}")
     print(f"   Client stats: {st_end.get('mb_clients_stats')}")
     print(f"   Top regs:     {st_end.get('mb_top_regs')}")
     print("\nALL TESTS PASSED.")
