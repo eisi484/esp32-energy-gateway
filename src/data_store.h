@@ -57,6 +57,7 @@ typedef struct {
     uint8_t  mb_client_count;
     uint32_t mb_cache_hits;
     uint32_t mb_cache_misses;
+    uint32_t mb_rejected_count;
     uint8_t  mb_blocks_cached;
 
     /* ── UDP / Marstek / Shelly Emulator Metrics ──────────────────────── */
@@ -80,8 +81,9 @@ typedef struct {
     int64_t  hichi_last_rx_ms;
 
     /* ── System status (for web UI) ──────────────────────────────────── */
-    bool    eth_connected;
-    char    eth_ip[20];
+    bool     eth_connected;
+    char     eth_ip[20];
+    uint32_t http_rejected_count;
 } gateway_data_t;
 
 /** Global data store, access only under g_data_mutex */

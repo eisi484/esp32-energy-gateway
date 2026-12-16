@@ -30,6 +30,8 @@
 #include "esp_mac.h"
 #include "esp_system.h"
 #include "esp_task_wdt.h"
+#include "lwip/sockets.h"
+#include "sdkconfig.h"
 #include "eth_init.h"
 #include "esp_timer.h"
 #include "esp_netif.h"
@@ -49,6 +51,8 @@
 
 #define TAG "http_server"
 #define STALE_THRESHOLD_MS 4000
+
+static httpd_handle_t s_httpd_server = NULL;
 
 /* ------------------------------------------------------------------ */
 /*  Reboot timer                                                        */
@@ -818,7 +822,8 @@ static esp_err_t handler_api_status_get(httpd_req_t *req)
     bool mb_up = false;
     char mb_err[64] = {0};
     uint8_t mb_clients = 0;
-    uint32_t mb_hits = 0, mb_misses = 0;
+    uint32_t mb_hits = 0, mb_misses = 0, mb_rejected = 0;
+    uint32_t http_rejected = 0;
     uint32_t udp_rx = 0, udp_tx = 0, udp_ct = 0, udp_rpc = 0;
     char udp_cli[32] = {0}, udp_proto[16] = {0};
     int64_t udp_age = -1;
@@ -839,6 +844,8 @@ static esp_err_t handler_api_status_get(httpd_req_t *req)
         mb_clients = g_data.mb_client_count;
         mb_hits = g_data.mb_cache_hits;
         mb_misses = g_data.mb_cache_misses;
+        mb_rejected = g_data.mb_rejected_count;
+        http_rejected = g_data.http_rejected_count;
 
         udp_rx  = g_data.udp_rx_count;
         udp_tx  = g_data.udp_tx_count;
@@ -890,12 +897,31 @@ static esp_err_t handler_api_status_get(httpd_req_t *req)
     data_store_get_stack_json(stack_json, 256);
     const char *rst_str = reset_reason_to_str(esp_reset_reason());
 
+    int sockets_used = 0;
+    for (int fd = LWIP_SOCKET_OFFSET; fd < LWIP_SOCKET_OFFSET + CONFIG_LWIP_MAX_SOCKETS; fd++) {
+        int stype = 0;
+        socklen_t slen = sizeof(stype);
+        if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) == 0) {
+            sockets_used++;
+        }
+    }
+
+    size_t http_open = 0;
+    if (s_httpd_server) {
+        int fds[16];
+        size_t cnt = 16;
+        if (httpd_get_client_list(s_httpd_server, &cnt, fds) == ESP_OK) {
+            http_open = cnt;
+        }
+    }
+
     int len = snprintf(buf, 4096,
         "{\"fw_version\":\"%s\",\"last_reset_reason\":\"%s\",\"reset_count\":%lu,"
         "\"eth\":%s,\"ip\":\"%s\","
+        "\"sockets_used\":%d,\"sockets_max\":%d,\"http_open\":%u,\"http_rejected\":%lu,"
         "\"src\":\"%s\",\"sh_ok\":%s,\"sh_err\":\"%s\",\"sh_age\":%lld,"
         "\"hi_en\":%s,\"hi_frames\":%lu,\"hi_crc\":%lu,\"hi_age\":%lld,"
-        "\"mb_up\":%s,\"mb_err\":\"%s\",\"mb_clients\":%u,\"mb_hits\":%lu,\"mb_misses\":%lu,"
+        "\"mb_up\":%s,\"mb_err\":\"%s\",\"mb_clients\":%u,\"mb_hits\":%lu,\"mb_misses\":%lu,\"mb_rejected\":%lu,"
         "\"mb_clients_stats\":%s,\"mb_top_regs\":%s,"
         "\"udp_rx\":%lu,\"udp_tx\":%lu,\"udp_ct\":%lu,\"udp_rpc\":%lu,"
         "\"udp_cli\":\"%s\",\"udp_proto\":\"%s\",\"udp_age\":%lld,"
@@ -904,12 +930,13 @@ static esp_err_t handler_api_status_get(httpd_req_t *req)
         "\"heap\":%lu,\"uptime\":%lu}",
         FW_VERSION, rst_str, (unsigned long)g_reset_count,
         eth_connected ? "true" : "false", eth_ip,
+        sockets_used, CONFIG_LWIP_MAX_SOCKETS, (unsigned)http_open, (unsigned long)http_rejected,
         src_str,
         sh_ok ? "true" : "false", sh_err, (long long)sh_age,
         g_cfg.hichi_enabled ? "true" : "false",
         (unsigned long)hi_frames, (unsigned long)hi_crc, (long long)hi_age,
         mb_up ? "true" : "false", mb_err, mb_clients,
-        (unsigned long)mb_hits, (unsigned long)mb_misses,
+        (unsigned long)mb_hits, (unsigned long)mb_misses, (unsigned long)mb_rejected,
         mb_clients_json, mb_top_json,
         (unsigned long)udp_rx, (unsigned long)udp_tx, (unsigned long)udp_ct, (unsigned long)udp_rpc,
         udp_cli, udp_proto, (long long)udp_age,
@@ -1518,8 +1545,6 @@ static const httpd_uri_t uri_gen1_em1    = { .uri = "/emeter/1", .method = HTTP_
 static const httpd_uri_t uri_gen1_em2    = { .uri = "/emeter/2", .method = HTTP_GET, .handler = handler_gen1_emeter_get };
 static const httpd_uri_t uri_gen1_settings = { .uri = "/settings", .method = HTTP_GET, .handler = handler_gen1_settings_get };
 
-static httpd_handle_t s_httpd_server = NULL;
-
 static void httpd_wdt_add_work(void *arg)
 {
     (void)arg;
@@ -1530,6 +1555,15 @@ static void httpd_wdt_feed_work(void *arg)
 {
     (void)arg;
     esp_task_wdt_reset();
+
+    /* Keep Web-UI reserve free: if > 8 HTTP sockets are open, close oldest idle */
+    if (s_httpd_server) {
+        int fds[16];
+        size_t cnt = 16;
+        if (httpd_get_client_list(s_httpd_server, &cnt, fds) == ESP_OK && cnt > 8) {
+            httpd_sess_trigger_close(s_httpd_server, fds[0]);
+        }
+    }
 }
 
 static void httpd_wdt_timer_cb(TimerHandle_t xTimer)
@@ -1546,7 +1580,7 @@ esp_err_t http_server_start(void)
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
 
     /* Sockets & LRU purge: auto-close idle keep-alive connections */
-    config.max_open_sockets = 7;
+    config.max_open_sockets = 12;
     config.lru_purge_enable = true;
     config.recv_wait_timeout = 5;
     config.send_wait_timeout = 5;
@@ -1585,7 +1619,7 @@ esp_err_t http_server_start(void)
 
     s_httpd_server = server;
     httpd_queue_work(server, httpd_wdt_add_work, NULL);
-    TimerHandle_t wdt_timer = xTimerCreate("httpd_wdt", pdMS_TO_TICKS(5000),
+    TimerHandle_t wdt_timer = xTimerCreate("httpd_wdt", pdMS_TO_TICKS(2000),
                                            pdTRUE, NULL, httpd_wdt_timer_cb);
     if (wdt_timer) xTimerStart(wdt_timer, 0);
 

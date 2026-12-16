@@ -15,6 +15,7 @@ Tests:
 
 import argparse
 import base64
+import http.client
 import json
 import socket
 import struct
@@ -91,7 +92,8 @@ def main():
 
     print("1. Checking /api/status ...")
     _, st = http_req(base_url, "/api/status")
-    assert st.get("fw_version") == "2.0.1", f"Unexpected fw_version: {st.get('fw_version')}"
+    assert st.get("fw_version") == "2.0.2", f"Unexpected fw_version: {st.get('fw_version')}"
+    assert st.get("sockets_max") == 32, f"Expected sockets_max=32, got {st.get('sockets_max')}"
     assert st.get("hi_en") is False, f"Expected hi_en=false, got {st.get('hi_en')}"
     assert st.get("src") in ("mqtt", "shelly", "huawei"), f"Unexpected meter src: {st.get('src')}"
     assert "last_reset_reason" in st and "reset_count" in st, "Missing reset diagnostics"
@@ -161,54 +163,80 @@ def main():
         s_sub1.close()
         s_sub2.close()
 
-    print(f"6. Running {args.modbus_minutes:.1f}-minute Modbus TCP load test (3 persistent clients + HTTP every 5s) ...")
+    print(f"6. Running {args.modbus_minutes:.1f}-minute load test "
+          f"(4 HTTP Keep-Alive + 2 Modbus + new HTTP every 5s) ...")
     _, st_start = http_req(base_url, "/api/status")
     rst_before = st_start["reset_count"]
     uptime_before = st_start["uptime"]
 
+    # 4 parallel Keep-Alive HTTP connections (like evcc shelly-3em)
+    ka_paths = ["/status", "/emeter/0", "/emeter/1", "/emeter/2"]
+    ka_conns = [http.client.HTTPConnection(args.host, 80, timeout=10) for _ in ka_paths]
+
+    # 2 persistent Modbus clients
     s_c1 = socket.create_connection((args.host, 502), timeout=10)
     s_c2 = socket.create_connection((args.host, 502), timeout=10)
-    s_c3 = socket.create_connection((args.host, 502), timeout=10)
     c1_regs = [(37100, 38), (32064, 2), (32080, 2)]
     c2_regs = [(37100, 10), (37113, 2), (32066, 50)]
-    c3_regs = [(37113, 2), (32064, 2), (32080, 2)]
     tid = 1
     end_t = time.time() + args.modbus_minutes * 60.0
-    last_http_t = 0.0
+    last_new_http_t = 0.0
+    new_http_ok = 0
     cycles = 0
     try:
         while time.time() < end_t:
+            # Poll 4 Keep-Alive HTTP connections every ~1s
+            for idx, (conn, path) in enumerate(zip(ka_conns, ka_paths)):
+                try:
+                    conn.request("GET", path, headers={"Connection": "keep-alive"})
+                    resp = conn.getresponse()
+                    resp.read()
+                    assert resp.status == 200, f"Keep-Alive {path} returned {resp.status}"
+                except Exception:
+                    conn.close()
+                    ka_conns[idx] = http.client.HTTPConnection(args.host, 80, timeout=10)
+                    ka_conns[idx].request("GET", path, headers={"Connection": "keep-alive"})
+                    resp = ka_conns[idx].getresponse()
+                    resp.read()
+                    assert resp.status == 200, f"Keep-Alive reconnect {path} returned {resp.status}"
+
+            # Poll 2 Modbus clients
             for start, cnt in c1_regs:
                 modbus_read_holding(s_c1, tid, 1, start, cnt)
                 tid = (tid % 65000) + 1
             for start, cnt in c2_regs:
                 modbus_read_holding(s_c2, tid, 1, start, cnt)
                 tid = (tid % 65000) + 1
-            for start, cnt in c3_regs:
-                modbus_read_holding(s_c3, tid, 1, start, cnt)
-                tid = (tid % 65000) + 1
 
+            # Every 5s: open a brand-new HTTP connection (like Web-UI)
             now_t = time.time()
-            if now_t - last_http_t >= 5.0:
-                http_req(base_url, "/api/status")
-                http_req(base_url, "/status")
-                last_http_t = now_t
+            if now_t - last_new_http_t >= 5.0:
+                c_new = http.client.HTTPConnection(args.host, 80, timeout=10)
+                c_new.request("GET", "/api/status", headers={"Connection": "close"})
+                r_new = c_new.getresponse()
+                body_new = json.loads(r_new.read().decode("utf-8"))
+                c_new.close()
+                assert r_new.status == 200 and body_new.get("eth"), "New HTTP connection failed!"
+                new_http_ok += 1
+                last_new_http_t = now_t
 
             cycles += 1
             time.sleep(1.0)
     finally:
+        for conn in ka_conns:
+            conn.close()
         s_c1.close()
         s_c2.close()
-        s_c3.close()
 
     _, st_end = http_req(base_url, "/api/status")
     assert st_end["reset_count"] == rst_before, \
         f"Device rebooted during load test! reset_count {rst_before} -> {st_end['reset_count']}"
     assert st_end["uptime"] >= uptime_before, "Uptime went backwards"
     assert st_end["mb_hits"] > st_start["mb_hits"], "Expected mb_hits to increase"
-    print(f"   OK: {cycles} cycles completed without reboot. "
-          f"hits={st_end['mb_hits']} (+{st_end['mb_hits'] - st_start['mb_hits']}), "
-          f"misses={st_end['mb_misses']} (+{st_end['mb_misses'] - st_start['mb_misses']})")
+    print(f"   OK: {cycles} cycles, {new_http_ok} new HTTP conns ok, "
+          f"sockets={st_end.get('sockets_used')}/{st_end.get('sockets_max')}, "
+          f"http_open={st_end.get('http_open')}, "
+          f"rejected(http={st_end.get('http_rejected')}, mb={st_end.get('mb_rejected')})")
     print(f"   Client stats: {st_end.get('mb_clients_stats')}")
     print(f"   Top regs:     {st_end.get('mb_top_regs')}")
     print("\nALL TESTS PASSED.")

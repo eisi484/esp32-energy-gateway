@@ -976,6 +976,10 @@ static void modbus_server_task(void *arg)
                 inet_ntoa_r(client_addr.sin_addr, peer_ip, sizeof(peer_ip));
                 if (!is_client_ip_allowed(peer_ip)) {
                     ESP_LOGW(TAG, "Rejected Modbus client %s (not in IP allowlist)", peer_ip);
+                    if (DATA_LOCK()) {
+                        g_data.mb_rejected_count++;
+                        DATA_UNLOCK();
+                    }
                     close(new_sock);
                     continue;
                 }
@@ -986,8 +990,9 @@ static void modbus_server_task(void *arg)
                 }
 
                 bool evicted = false;
-                /* If all slots full, evict the oldest inactive client */
+                /* If all slots full, only evict a client inactive > 60s; otherwise reject new */
                 if (slot < 0) {
+                    int64_t now_acc = esp_timer_get_time() / 1000LL;
                     int64_t oldest = INT64_MAX;
                     int evict_idx = 0;
                     for (int i = 0; i < MODBUS_MAX_CLIENTS; i++) {
@@ -996,12 +1001,23 @@ static void modbus_server_task(void *arg)
                             evict_idx = i;
                         }
                     }
-                    ESP_LOGW(TAG, "Evicting inactive Modbus client slot %d (%s) for new connection from %s",
-                             evict_idx, client_ips[evict_idx], peer_ip);
-                    close(clients[evict_idx]);
-                    clients[evict_idx] = -1;
-                    slot = evict_idx;
-                    evicted = true;
+                    if ((now_acc - oldest) > 60000LL) {
+                        ESP_LOGW(TAG, "Evicting idle (>60s) Modbus client slot %d (%s) for %s",
+                                 evict_idx, client_ips[evict_idx], peer_ip);
+                        close(clients[evict_idx]);
+                        clients[evict_idx] = -1;
+                        slot = evict_idx;
+                        evicted = true;
+                    } else {
+                        ESP_LOGW(TAG, "Rejected Modbus client %s: all %d slots active (oldest idle %lld ms < 60000 ms)",
+                                 peer_ip, MODBUS_MAX_CLIENTS, (long long)(now_acc - oldest));
+                        if (DATA_LOCK()) {
+                            g_data.mb_rejected_count++;
+                            DATA_UNLOCK();
+                        }
+                        close(new_sock);
+                        continue;
+                    }
                 }
 
                 int keepalive = 1, keepidle = 10, keepintvl = 3, keepcnt = 3;
