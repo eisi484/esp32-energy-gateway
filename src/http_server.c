@@ -29,6 +29,7 @@
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_system.h"
+#include "esp_task_wdt.h"
 #include "eth_init.h"
 #include "esp_timer.h"
 #include "esp_netif.h"
@@ -120,11 +121,12 @@ static bool check_host_header(httpd_req_t *req)
         return true;
     }
 
-    char cur_ip[20];
-    DATA_LOCK();
-    strncpy(cur_ip, g_data.eth_ip, sizeof(cur_ip) - 1);
-    cur_ip[sizeof(cur_ip) - 1] = '\0';
-    DATA_UNLOCK();
+    char cur_ip[20] = {0};
+    if (DATA_LOCK()) {
+        strncpy(cur_ip, g_data.eth_ip, sizeof(cur_ip) - 1);
+        cur_ip[sizeof(cur_ip) - 1] = '\0';
+        DATA_UNLOCK();
+    }
 
     if (cur_ip[0] != '\0' && strcmp(host, cur_ip) == 0) {
         return true;
@@ -811,44 +813,56 @@ static esp_err_t handler_api_status_get(httpd_req_t *req)
     bool sh_ok = data_store_get_shelly_snapshot(&snap) && snap.shelly_valid;
     int64_t sh_age = sh_ok && (now_ms >= snap.shelly_last_update_ms) ? (now_ms - snap.shelly_last_update_ms) : 0;
 
-    DATA_LOCK();
-    bool eth_connected = g_data.eth_connected;
-    char eth_ip[20];
-    memcpy(eth_ip, g_data.eth_ip, sizeof(eth_ip));
-    bool mb_up = g_data.mb_upstream_connected;
-    char mb_err[64];
-    strncpy(mb_err, g_data.mb_upstream_err, sizeof(mb_err) - 1);
-    mb_err[sizeof(mb_err) - 1] = '\0';
-    uint8_t mb_clients = g_data.mb_client_count;
-    uint32_t mb_hits = g_data.mb_cache_hits;
-    uint32_t mb_misses = g_data.mb_cache_misses;
+    bool eth_connected = false;
+    char eth_ip[20] = {0};
+    bool mb_up = false;
+    char mb_err[64] = {0};
+    uint8_t mb_clients = 0;
+    uint32_t mb_hits = 0, mb_misses = 0;
+    uint32_t udp_rx = 0, udp_tx = 0, udp_ct = 0, udp_rpc = 0;
+    char udp_cli[32] = {0}, udp_proto[16] = {0};
+    int64_t udp_age = -1;
+    char sh_err[64] = {0};
+    uint8_t mq_clients = 0;
+    uint32_t mq_msgs = 0;
+    char mq_cli[32] = {0};
+    int64_t mq_age = -1;
+    uint32_t hi_frames = 0, hi_crc = 0;
+    int64_t hi_age = -1;
 
-    uint32_t udp_rx  = g_data.udp_rx_count;
-    uint32_t udp_tx  = g_data.udp_tx_count;
-    uint32_t udp_ct  = g_data.udp_ct002_count;
-    uint32_t udp_rpc = g_data.udp_rpc_count;
-    char udp_cli[32];
-    strncpy(udp_cli, g_data.udp_last_client, sizeof(udp_cli) - 1);
-    udp_cli[sizeof(udp_cli) - 1] = '\0';
-    char udp_proto[16];
-    strncpy(udp_proto, g_data.udp_last_proto, sizeof(udp_proto) - 1);
-    udp_proto[sizeof(udp_proto) - 1] = '\0';
-    int64_t udp_age = (g_data.udp_last_rx_ms > 0 && now_ms >= g_data.udp_last_rx_ms) ? (now_ms - g_data.udp_last_rx_ms) : -1;
-    char sh_err[64];
-    strncpy(sh_err, g_data.sh_err, sizeof(sh_err) - 1);
-    sh_err[sizeof(sh_err) - 1] = '\0';
+    if (DATA_LOCK()) {
+        eth_connected = g_data.eth_connected;
+        memcpy(eth_ip, g_data.eth_ip, sizeof(eth_ip));
+        mb_up = g_data.mb_upstream_connected;
+        strncpy(mb_err, g_data.mb_upstream_err, sizeof(mb_err) - 1);
+        mb_err[sizeof(mb_err) - 1] = '\0';
+        mb_clients = g_data.mb_client_count;
+        mb_hits = g_data.mb_cache_hits;
+        mb_misses = g_data.mb_cache_misses;
 
-    uint8_t mq_clients = g_data.mqtt_clients_count;
-    uint32_t mq_msgs = g_data.mqtt_rx_msgs;
-    char mq_cli[32];
-    strncpy(mq_cli, g_data.mqtt_last_client, sizeof(mq_cli) - 1);
-    mq_cli[sizeof(mq_cli) - 1] = '\0';
-    int64_t mq_age = (g_data.mqtt_last_rx_ms > 0 && now_ms >= g_data.mqtt_last_rx_ms) ? (now_ms - g_data.mqtt_last_rx_ms) : -1;
+        udp_rx  = g_data.udp_rx_count;
+        udp_tx  = g_data.udp_tx_count;
+        udp_ct  = g_data.udp_ct002_count;
+        udp_rpc = g_data.udp_rpc_count;
+        strncpy(udp_cli, g_data.udp_last_client, sizeof(udp_cli) - 1);
+        udp_cli[sizeof(udp_cli) - 1] = '\0';
+        strncpy(udp_proto, g_data.udp_last_proto, sizeof(udp_proto) - 1);
+        udp_proto[sizeof(udp_proto) - 1] = '\0';
+        udp_age = (g_data.udp_last_rx_ms > 0 && now_ms >= g_data.udp_last_rx_ms) ? (now_ms - g_data.udp_last_rx_ms) : -1;
+        strncpy(sh_err, g_data.sh_err, sizeof(sh_err) - 1);
+        sh_err[sizeof(sh_err) - 1] = '\0';
 
-    uint32_t hi_frames = g_data.hichi_rx_frames;
-    uint32_t hi_crc    = g_data.hichi_crc_errors;
-    int64_t  hi_age    = (g_data.hichi_last_rx_ms > 0 && now_ms >= g_data.hichi_last_rx_ms) ? (now_ms - g_data.hichi_last_rx_ms) : -1;
-    DATA_UNLOCK();
+        mq_clients = g_data.mqtt_clients_count;
+        mq_msgs = g_data.mqtt_rx_msgs;
+        strncpy(mq_cli, g_data.mqtt_last_client, sizeof(mq_cli) - 1);
+        mq_cli[sizeof(mq_cli) - 1] = '\0';
+        mq_age = (g_data.mqtt_last_rx_ms > 0 && now_ms >= g_data.mqtt_last_rx_ms) ? (now_ms - g_data.mqtt_last_rx_ms) : -1;
+
+        hi_frames = g_data.hichi_rx_frames;
+        hi_crc    = g_data.hichi_crc_errors;
+        hi_age    = (g_data.hichi_last_rx_ms > 0 && now_ms >= g_data.hichi_last_rx_ms) ? (now_ms - g_data.hichi_last_rx_ms) : -1;
+        DATA_UNLOCK();
+    }
 
     const char *src_str = "none";
     if (sh_ok) {
@@ -1159,10 +1173,11 @@ static esp_err_t handler_shelly_get_status_get(httpd_req_t *req)
         return ESP_OK;
     }
 
-    char eth_ip[20];
-    DATA_LOCK();
-    memcpy(eth_ip, g_data.eth_ip, sizeof(eth_ip));
-    DATA_UNLOCK();
+    char eth_ip[20] = {0};
+    if (DATA_LOCK()) {
+        memcpy(eth_ip, g_data.eth_ip, sizeof(eth_ip));
+        DATA_UNLOCK();
+    }
 
     char mac[13], dev_id[32];
     get_device_identity(mac, sizeof(mac), dev_id, sizeof(dev_id));
@@ -1223,10 +1238,11 @@ static esp_err_t handler_gen1_status_get(httpd_req_t *req)
         return ESP_OK;
     }
 
-    char eth_ip[20];
-    DATA_LOCK();
-    memcpy(eth_ip, g_data.eth_ip, sizeof(eth_ip));
-    DATA_UNLOCK();
+    char eth_ip[20] = {0};
+    if (DATA_LOCK()) {
+        memcpy(eth_ip, g_data.eth_ip, sizeof(eth_ip));
+        DATA_UNLOCK();
+    }
 
     char mac[13], dev_id[32];
     get_device_identity(mac, sizeof(mac), dev_id, sizeof(dev_id));
@@ -1502,6 +1518,28 @@ static const httpd_uri_t uri_gen1_em1    = { .uri = "/emeter/1", .method = HTTP_
 static const httpd_uri_t uri_gen1_em2    = { .uri = "/emeter/2", .method = HTTP_GET, .handler = handler_gen1_emeter_get };
 static const httpd_uri_t uri_gen1_settings = { .uri = "/settings", .method = HTTP_GET, .handler = handler_gen1_settings_get };
 
+static httpd_handle_t s_httpd_server = NULL;
+
+static void httpd_wdt_add_work(void *arg)
+{
+    (void)arg;
+    esp_task_wdt_add(NULL);
+}
+
+static void httpd_wdt_feed_work(void *arg)
+{
+    (void)arg;
+    esp_task_wdt_reset();
+}
+
+static void httpd_wdt_timer_cb(TimerHandle_t xTimer)
+{
+    (void)xTimer;
+    if (s_httpd_server) {
+        httpd_queue_work(s_httpd_server, httpd_wdt_feed_work, NULL);
+    }
+}
+
 esp_err_t http_server_start(void)
 {
     httpd_handle_t server = NULL;
@@ -1544,6 +1582,12 @@ esp_err_t http_server_start(void)
     httpd_register_uri_handler(server, &uri_gen1_em1);
     httpd_register_uri_handler(server, &uri_gen1_em2);
     httpd_register_uri_handler(server, &uri_gen1_settings);
+
+    s_httpd_server = server;
+    httpd_queue_work(server, httpd_wdt_add_work, NULL);
+    TimerHandle_t wdt_timer = xTimerCreate("httpd_wdt", pdMS_TO_TICKS(5000),
+                                           pdTRUE, NULL, httpd_wdt_timer_cb);
+    if (wdt_timer) xTimerStart(wdt_timer, 0);
 
     ESP_LOGI(TAG, "HTTP server started on port %d (Auth & CSRF enabled)", config.server_port);
     return ESP_OK;

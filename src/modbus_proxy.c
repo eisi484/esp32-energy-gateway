@@ -30,6 +30,7 @@
 
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_task_wdt.h"
 
 #include "nvs_config.h"
 #include "data_store.h"
@@ -407,27 +408,30 @@ static int upstream_connect(void)
             getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_error, &optlen);
             if (so_error != 0) {
                 ESP_LOGW(TAG, "connect failed: so_error=%d", so_error);
-                DATA_LOCK();
-                snprintf(g_data.mb_upstream_err, sizeof(g_data.mb_upstream_err), "so_error=%d", so_error);
-                DATA_UNLOCK();
+                if (DATA_LOCK()) {
+                    snprintf(g_data.mb_upstream_err, sizeof(g_data.mb_upstream_err), "so_error=%d", so_error);
+                    DATA_UNLOCK();
+                }
                 close(sock);
                 s_last_connect_fail_ms = now_ms;
                 return -1;
             }
         } else {
             ESP_LOGW(TAG, "connect timeout (4s) to %s:%u", g_cfg.huawei_ip, g_cfg.huawei_port);
-            DATA_LOCK();
-            snprintf(g_data.mb_upstream_err, sizeof(g_data.mb_upstream_err), "timeout 4s");
-            DATA_UNLOCK();
+            if (DATA_LOCK()) {
+                snprintf(g_data.mb_upstream_err, sizeof(g_data.mb_upstream_err), "timeout 4s");
+                DATA_UNLOCK();
+            }
             close(sock);
             s_last_connect_fail_ms = now_ms;
             return -1;
         }
     } else if (res < 0) {
         ESP_LOGW(TAG, "connect error errno=%d", errno);
-        DATA_LOCK();
-        snprintf(g_data.mb_upstream_err, sizeof(g_data.mb_upstream_err), "errno=%d", errno);
-        DATA_UNLOCK();
+        if (DATA_LOCK()) {
+            snprintf(g_data.mb_upstream_err, sizeof(g_data.mb_upstream_err), "errno=%d", errno);
+            DATA_UNLOCK();
+        }
         close(sock);
         s_last_connect_fail_ms = now_ms;
         return -1;
@@ -445,10 +449,11 @@ static int upstream_connect(void)
     setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 
     s_upstream_sock = sock;
-    DATA_LOCK();
-    g_data.mb_upstream_connected = true;
-    snprintf(g_data.mb_upstream_err, sizeof(g_data.mb_upstream_err), "OK");
-    DATA_UNLOCK();
+    if (DATA_LOCK()) {
+        g_data.mb_upstream_connected = true;
+        snprintf(g_data.mb_upstream_err, sizeof(g_data.mb_upstream_err), "OK");
+        DATA_UNLOCK();
+    }
     ESP_LOGI(TAG, "Connected to Huawei SDongle %s:%u", g_cfg.huawei_ip, g_cfg.huawei_port);
 
     /* SDongle stabilization pause */
@@ -461,12 +466,13 @@ static void upstream_disconnect(const char *reason)
     if (s_upstream_sock >= 0) {
         close(s_upstream_sock);
         s_upstream_sock = -1;
-        DATA_LOCK();
-        g_data.mb_upstream_connected = false;
-        if (reason) {
-            snprintf(g_data.mb_upstream_err, sizeof(g_data.mb_upstream_err), "%s", reason);
+        if (DATA_LOCK()) {
+            g_data.mb_upstream_connected = false;
+            if (reason) {
+                snprintf(g_data.mb_upstream_err, sizeof(g_data.mb_upstream_err), "%s", reason);
+            }
+            DATA_UNLOCK();
         }
-        DATA_UNLOCK();
         ESP_LOGW(TAG, "Disconnected from SDongle: %s", reason ? reason : "unspecified");
     }
 }
@@ -525,9 +531,10 @@ static int upstream_transact(uint8_t uid, const uint8_t *req_pdu, size_t req_pdu
     }
 
     s_last_upstream_ms = esp_timer_get_time() / 1000LL;
-    DATA_LOCK();
-    g_data.mb_upstream_last_ms = s_last_upstream_ms;
-    DATA_UNLOCK();
+    if (DATA_LOCK()) {
+        g_data.mb_upstream_last_ms = s_last_upstream_ms;
+        DATA_UNLOCK();
+    }
 
     /* body[0] is UID, body[1..] is PDU */
     size_t pdu_len = resp_len - 1u;
@@ -588,11 +595,12 @@ static void cache_invalidate_overlap(uint8_t uid, uint16_t start, uint16_t count
 
 /**
  * @brief Find matching slot or allocate slot with LRU eviction.
+ *        Returns -1 if all slots are currently busy (fetching).
  */
 static int cache_find_or_alloc_slot(uint8_t uid, uint8_t fc, uint16_t start, uint16_t count)
 {
     int empty_slot = -1;
-    int lru_slot   = 0;
+    int lru_slot   = -1;
     int64_t oldest_time = INT64_MAX;
 
     for (int i = 0; i < MAX_CACHE_ENTRIES; i++) {
@@ -606,7 +614,7 @@ static int cache_find_or_alloc_slot(uint8_t uid, uint8_t fc, uint16_t start, uin
         if (!s_cache[i].valid && !s_cache[i].fetching && empty_slot < 0) {
             empty_slot = i;
         }
-        if (s_cache[i].last_access_ms < oldest_time && !s_cache[i].fetching) {
+        if (!s_cache[i].fetching && s_cache[i].last_access_ms < oldest_time) {
             oldest_time = s_cache[i].last_access_ms;
             lru_slot = i;
         }
@@ -616,9 +624,67 @@ static int cache_find_or_alloc_slot(uint8_t uid, uint8_t fc, uint16_t start, uin
     return lru_slot;
 }
 
+/* ── Async Stale-While-Revalidate Background Refresh ─────────────────────── */
+typedef struct {
+    bool     pending;
+    int      slot;
+    uint8_t  uid;
+    uint8_t  fc;
+    uint16_t start;
+    uint16_t count;
+} bg_refresh_req_t;
+
+static bg_refresh_req_t s_bg_req;
+static TaskHandle_t     s_bg_task_handle = NULL;
+
+static int fetch_block_upstream(uint8_t uid, uint8_t fc, uint16_t start, uint16_t count,
+                                uint16_t *out_regs);
+
+static void mb_bg_refresh_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+        bg_refresh_req_t req;
+        xSemaphoreTake(s_cache_mutex, portMAX_DELAY);
+        req = s_bg_req;
+        s_bg_req.pending = false;
+        xSemaphoreGive(s_cache_mutex);
+
+        if (!req.pending || req.slot < 0 || req.slot >= (int)MAX_CACHE_ENTRIES) {
+            continue;
+        }
+
+        int ret = -1;
+        uint16_t tmp_regs[MAX_REGS_PER_READ];
+        if (xSemaphoreTake(s_upstream_mutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
+            ret = fetch_block_upstream(req.uid, req.fc, req.start, req.count, tmp_regs);
+            xSemaphoreGive(s_upstream_mutex);
+        }
+
+        xSemaphoreTake(s_cache_mutex, portMAX_DELAY);
+        if (s_cache[req.slot].unit_id == req.uid &&
+            s_cache[req.slot].fc == req.fc &&
+            s_cache[req.slot].start_addr == req.start &&
+            s_cache[req.slot].count == req.count) {
+            if (ret == 0) {
+                memcpy(s_cache[req.slot].regs, tmp_regs, (size_t)req.count * 2u);
+                s_cache[req.slot].last_update_ms = esp_timer_get_time() / 1000LL;
+                s_cache[req.slot].valid = true;
+                xEventGroupSetBits(s_cache[req.slot].wait_event, COALESCE_BIT_OK);
+            } else {
+                xEventGroupSetBits(s_cache[req.slot].wait_event, COALESCE_BIT_ERR);
+            }
+        }
+        s_cache[req.slot].fetching = false;
+        xSemaphoreGive(s_cache_mutex);
+    }
+}
+
 /**
  * @brief Fetch a register block from SDongle and store into cache slot.
- * Caller MUST hold s_upstream_mutex.
+ * Caller MUST hold s_upstream_mutex (and MUST NOT hold s_cache_mutex).
  */
 static int fetch_block_upstream(uint8_t uid, uint8_t fc, uint16_t start, uint16_t count,
                                 uint16_t *out_regs)
@@ -640,9 +706,10 @@ static int fetch_block_upstream(uint8_t uid, uint8_t fc, uint16_t start, uint16_
     /* Check Modbus exception */
     if (resp_pdu[0] & 0x80u) {
         ESP_LOGW(TAG, "Upstream exception: FC=0x%02X code=0x%02X", resp_pdu[0], resp_pdu[1]);
-        DATA_LOCK();
-        snprintf(g_data.mb_upstream_err, sizeof(g_data.mb_upstream_err), "Dongle Exc 0x%02X", resp_pdu[1]);
-        DATA_UNLOCK();
+        if (DATA_LOCK()) {
+            snprintf(g_data.mb_upstream_err, sizeof(g_data.mb_upstream_err), "Dongle Exc 0x%02X", resp_pdu[1]);
+            DATA_UNLOCK();
+        }
         return resp_pdu[1];
     }
 
@@ -712,60 +779,64 @@ static int cache_get_or_fetch(uint8_t uid, uint8_t fc, uint16_t start, uint16_t 
                 s_cache[hit_slot].last_access_ms = now_ms;
                 memcpy(out_bytes, &s_cache[hit_slot].regs[offset], (size_t)count * 2u);
                 xSemaphoreGive(s_cache_mutex);
-                DATA_LOCK();
-                g_data.mb_cache_hits++;
-                DATA_UNLOCK();
+                if (DATA_LOCK()) {
+                    g_data.mb_cache_hits++;
+                    DATA_UNLOCK();
+                }
                 if (out_hit) *out_hit = true;
                 return 0;
             }
 
-            /* Stale-while-revalidate Hit: return current data, refresh cached block in background */
+            /* Stale-while-revalidate Hit: return current data immediately, schedule async refresh */
             if (age <= eff_max_age) {
                 s_cache[hit_slot].last_access_ms = now_ms;
                 memcpy(out_bytes, &s_cache[hit_slot].regs[offset], (size_t)count * 2u);
-                DATA_LOCK();
-                g_data.mb_cache_hits++;
-                DATA_UNLOCK();
-                if (out_hit) *out_hit = true;
-
-                if (!s_cache[hit_slot].fetching) {
-                    uint16_t bg_start = s_cache[hit_slot].start_addr;
-                    uint16_t bg_count = s_cache[hit_slot].count;
+                if (!s_cache[hit_slot].fetching && !s_bg_req.pending && s_bg_task_handle) {
                     s_cache[hit_slot].fetching = true;
                     xEventGroupClearBits(s_cache[hit_slot].wait_event, COALESCE_BIT_OK | COALESCE_BIT_ERR);
+                    s_bg_req.pending = true;
+                    s_bg_req.slot    = hit_slot;
+                    s_bg_req.uid     = uid;
+                    s_bg_req.fc      = fc;
+                    s_bg_req.start   = s_cache[hit_slot].start_addr;
+                    s_bg_req.count   = s_cache[hit_slot].count;
                     xSemaphoreGive(s_cache_mutex);
-
-                    if (xSemaphoreTake(s_upstream_mutex, 0) == pdTRUE) {
-                        uint16_t tmp_regs[MAX_REGS_PER_READ];
-                        int ret = fetch_block_upstream(uid, fc, bg_start, bg_count, tmp_regs);
-                        if (ret == 0 && xSemaphoreTake(s_cache_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-                            memcpy(s_cache[hit_slot].regs, tmp_regs, (size_t)bg_count * 2u);
-                            s_cache[hit_slot].last_update_ms = esp_timer_get_time() / 1000LL;
-                            s_cache[hit_slot].valid = true;
-                            xSemaphoreGive(s_cache_mutex);
-                        }
-                        xSemaphoreGive(s_upstream_mutex);
-                    }
-
-                    if (xSemaphoreTake(s_cache_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-                        s_cache[hit_slot].fetching = false;
-                        xSemaphoreGive(s_cache_mutex);
-                    }
+                    xTaskNotifyGive(s_bg_task_handle);
                 } else {
                     xSemaphoreGive(s_cache_mutex);
                 }
+                if (DATA_LOCK()) {
+                    g_data.mb_cache_hits++;
+                    DATA_UNLOCK();
+                }
+                if (out_hit) *out_hit = true;
                 return 0;
             }
         }
 
         /* 2. Hard Miss or age > max_age_ms */
         slot = cache_find_or_alloc_slot(uid, fc, start, count);
+        if (slot < 0) {
+            /* All cache slots busy/fetching: bypass cache and query upstream directly */
+            xSemaphoreGive(s_cache_mutex);
+            if (DATA_LOCK()) {
+                g_data.mb_cache_misses++;
+                DATA_UNLOCK();
+            }
+            if (xSemaphoreTake(s_upstream_mutex, pdMS_TO_TICKS(5000)) != pdTRUE) {
+                return MB_EXC_SLAVE_BUSY;
+            }
+            uint16_t direct_regs[MAX_REGS_PER_READ];
+            int d_rc = fetch_block_upstream(uid, fc, start, count, direct_regs);
+            xSemaphoreGive(s_upstream_mutex);
+            if (d_rc == 0) {
+                memcpy(out_bytes, direct_regs, (size_t)count * 2u);
+                return 0;
+            }
+            return (d_rc > 0) ? d_rc : MB_EXC_GATEWAY_TARGET;
+        }
+
         s_cache[slot].last_access_ms = now_ms;
-
-        DATA_LOCK();
-        g_data.mb_cache_misses++;
-        DATA_UNLOCK();
-
         if (s_cache[slot].fetching) {
             is_fetching = true;
             wait_evt = s_cache[slot].wait_event;
@@ -778,6 +849,11 @@ static int cache_get_or_fetch(uint8_t uid, uint8_t fc, uint16_t start, uint16_t 
             xEventGroupClearBits(s_cache[slot].wait_event, COALESCE_BIT_OK | COALESCE_BIT_ERR);
         }
         xSemaphoreGive(s_cache_mutex);
+
+        if (DATA_LOCK()) {
+            g_data.mb_cache_misses++;
+            DATA_UNLOCK();
+        }
     } else {
         return MB_EXC_SLAVE_BUSY;
     }
@@ -796,13 +872,12 @@ static int cache_get_or_fetch(uint8_t uid, uint8_t fc, uint16_t start, uint16_t 
         return MB_EXC_GATEWAY_TARGET;
     }
 
-    /* We are the primary fetcher */
+    /* Primary fetcher: clear fetching with portMAX_DELAY so it can never get stuck */
     if (xSemaphoreTake(s_upstream_mutex, pdMS_TO_TICKS(5000)) != pdTRUE) {
-        if (xSemaphoreTake(s_cache_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-            s_cache[slot].fetching = false;
-            xEventGroupSetBits(s_cache[slot].wait_event, COALESCE_BIT_ERR);
-            xSemaphoreGive(s_cache_mutex);
-        }
+        xSemaphoreTake(s_cache_mutex, portMAX_DELAY);
+        s_cache[slot].fetching = false;
+        xEventGroupSetBits(s_cache[slot].wait_event, COALESCE_BIT_ERR);
+        xSemaphoreGive(s_cache_mutex);
         return MB_EXC_SLAVE_BUSY;
     }
 
@@ -810,24 +885,21 @@ static int cache_get_or_fetch(uint8_t uid, uint8_t fc, uint16_t start, uint16_t 
     int rc = fetch_block_upstream(uid, fc, start, count, fetched_regs);
     xSemaphoreGive(s_upstream_mutex);
 
-    if (xSemaphoreTake(s_cache_mutex, pdMS_TO_TICKS(200)) == pdTRUE) {
-        s_cache[slot].fetching = false;
-        if (rc == 0) {
-            memcpy(s_cache[slot].regs, fetched_regs, (size_t)count * 2u);
-            s_cache[slot].last_update_ms = esp_timer_get_time() / 1000LL;
-            s_cache[slot].valid = true;
-            xEventGroupSetBits(s_cache[slot].wait_event, COALESCE_BIT_OK);
-            memcpy(out_bytes, fetched_regs, (size_t)count * 2u);
-            xSemaphoreGive(s_cache_mutex);
-            return 0;
-        } else {
-            xEventGroupSetBits(s_cache[slot].wait_event, COALESCE_BIT_ERR);
-            xSemaphoreGive(s_cache_mutex);
-            return (rc > 0) ? rc : MB_EXC_GATEWAY_TARGET;
-        }
+    xSemaphoreTake(s_cache_mutex, portMAX_DELAY);
+    s_cache[slot].fetching = false;
+    if (rc == 0) {
+        memcpy(s_cache[slot].regs, fetched_regs, (size_t)count * 2u);
+        s_cache[slot].last_update_ms = esp_timer_get_time() / 1000LL;
+        s_cache[slot].valid = true;
+        xEventGroupSetBits(s_cache[slot].wait_event, COALESCE_BIT_OK);
+        memcpy(out_bytes, fetched_regs, (size_t)count * 2u);
+        xSemaphoreGive(s_cache_mutex);
+        return 0;
+    } else {
+        xEventGroupSetBits(s_cache[slot].wait_event, COALESCE_BIT_ERR);
+        xSemaphoreGive(s_cache_mutex);
+        return (rc > 0) ? rc : MB_EXC_GATEWAY_TARGET;
     }
-
-    return MB_EXC_SLAVE_BUSY;
 }
 
 /* ════════════════════════════════════════════════════════════════════════════
@@ -874,7 +946,10 @@ static void modbus_server_task(void *arg)
         client_ips[i][0] = '\0';
     }
 
+    esp_task_wdt_add(NULL);
+
     for (;;) {
+        esp_task_wdt_reset();
         fd_set read_fds;
         FD_ZERO(&read_fds);
         FD_SET(listen_sock, &read_fds);
@@ -910,6 +985,7 @@ static void modbus_server_task(void *arg)
                     if (clients[i] < 0) { slot = i; break; }
                 }
 
+                bool evicted = false;
                 /* If all slots full, evict the oldest inactive client */
                 if (slot < 0) {
                     int64_t oldest = INT64_MAX;
@@ -920,10 +996,12 @@ static void modbus_server_task(void *arg)
                             evict_idx = i;
                         }
                     }
-                    ESP_LOGW(TAG, "Evicting inactive client slot %d for new connection", evict_idx);
+                    ESP_LOGW(TAG, "Evicting inactive Modbus client slot %d (%s) for new connection from %s",
+                             evict_idx, client_ips[evict_idx], peer_ip);
                     close(clients[evict_idx]);
                     clients[evict_idx] = -1;
                     slot = evict_idx;
+                    evicted = true;
                 }
 
                 int keepalive = 1, keepidle = 10, keepintvl = 3, keepcnt = 3;
@@ -936,9 +1014,10 @@ static void modbus_server_task(void *arg)
                 client_activity[slot] = esp_timer_get_time() / 1000LL;
                 strlcpy(client_ips[slot], peer_ip, sizeof(client_ips[slot]));
 
-                DATA_LOCK();
-                g_data.mb_client_count++;
-                DATA_UNLOCK();
+                if (!evicted && DATA_LOCK()) {
+                    g_data.mb_client_count++;
+                    DATA_UNLOCK();
+                }
             }
         }
 
@@ -952,11 +1031,14 @@ static void modbus_server_task(void *arg)
             /* Read MBAP header (6 bytes) */
             uint8_t mbap[MBAP_HEADER_LEN];
             if (recv_exact(csock, mbap, MBAP_HEADER_LEN) != 0) {
+                ESP_LOGW(TAG, "Closing Modbus client slot %d (%s): MBAP recv failed/EOF (errno=%d)",
+                         i, client_ips[i], errno);
                 close(csock);
                 clients[i] = -1;
-                DATA_LOCK();
-                if (g_data.mb_client_count > 0) g_data.mb_client_count--;
-                DATA_UNLOCK();
+                if (DATA_LOCK()) {
+                    if (g_data.mb_client_count > 0) g_data.mb_client_count--;
+                    DATA_UNLOCK();
+                }
                 continue;
             }
 
@@ -965,21 +1047,27 @@ static void modbus_server_task(void *arg)
             uint16_t pdu_len = ((uint16_t)mbap[4] << 8) | mbap[5];
 
             if (pid != 0x0000u || pdu_len < 2u || pdu_len > 256u) {
+                ESP_LOGW(TAG, "Closing Modbus client slot %d (%s): invalid MBAP header (pid=0x%04X len=%u)",
+                         i, client_ips[i], pid, pdu_len);
                 close(csock);
                 clients[i] = -1;
-                DATA_LOCK();
-                if (g_data.mb_client_count > 0) g_data.mb_client_count--;
-                DATA_UNLOCK();
+                if (DATA_LOCK()) {
+                    if (g_data.mb_client_count > 0) g_data.mb_client_count--;
+                    DATA_UNLOCK();
+                }
                 continue;
             }
 
             uint8_t body[256];
             if (recv_exact(csock, body, pdu_len) != 0) {
+                ESP_LOGW(TAG, "Closing Modbus client slot %d (%s): PDU recv failed (len=%u errno=%d)",
+                         i, client_ips[i], pdu_len, errno);
                 close(csock);
                 clients[i] = -1;
-                DATA_LOCK();
-                if (g_data.mb_client_count > 0) g_data.mb_client_count--;
-                DATA_UNLOCK();
+                if (DATA_LOCK()) {
+                    if (g_data.mb_client_count > 0) g_data.mb_client_count--;
+                    DATA_UNLOCK();
+                }
                 continue;
             }
 
@@ -1134,6 +1222,7 @@ void modbus_proxy_start(void)
 {
     cache_init();
 
+    xTaskCreate(mb_bg_refresh_task, "mb_bg_ref", 4096u, NULL, 4u, &s_bg_task_handle);
     TaskHandle_t h = NULL;
     xTaskCreate(modbus_server_task, "mb_server", 8192u, NULL, 5u, &h);
     data_store_register_task("mb_server", h);
@@ -1277,9 +1366,10 @@ bool modbus_proxy_read_meter(shelly_data_snapshot_t *out_snap)
     out_snap->shelly_last_update_ms = esp_timer_get_time() / 1000LL;
     out_snap->active_meter_source   = METER_SRC_HUAWEI;
 
-    DATA_LOCK();
-    g_data.huawei_meter_last_update_ms = out_snap->shelly_last_update_ms;
-    DATA_UNLOCK();
+    if (DATA_LOCK()) {
+        g_data.huawei_meter_last_update_ms = out_snap->shelly_last_update_ms;
+        DATA_UNLOCK();
+    }
 
     return true;
 }

@@ -5,6 +5,7 @@
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_ota_ops.h"
+#include "esp_task_wdt.h"
 
 #include "nvs_config.h"
 #include "data_store.h"
@@ -37,6 +38,14 @@ void app_main(void) {
 
     /* 1. Initialize NVS and load config */
     ESP_ERROR_CHECK(config_init());
+
+    /* Configure Task Watchdog to 30s with panic/reboot on hang */
+    esp_task_wdt_config_t twdt_cfg = {
+        .timeout_ms     = 30000,
+        .idle_core_mask = (1 << 0) | (1 << 1),
+        .trigger_panic  = true,
+    };
+    esp_task_wdt_reconfigure(&twdt_cfg);
 
     /* 2. Initialize shared data store */
     data_store_init();

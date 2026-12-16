@@ -66,11 +66,12 @@ static void eth_event_handler(void *arg, esp_event_base_t event_base,
         ESP_LOGI(TAG_LOCAL, "Ethernet link up");
         /* If static IP is active, LwIP does not trigger DHCP got_ip; update status here */
         if (g_cfg.use_static_ip == 1 && !s_recovery_active) {
-            DATA_LOCK();
-            g_data.eth_connected = true;
-            strncpy(g_data.eth_ip, g_cfg.static_ip, sizeof(g_data.eth_ip) - 1);
-            g_data.eth_ip[sizeof(g_data.eth_ip) - 1] = '\0';
-            DATA_UNLOCK();
+            if (DATA_LOCK()) {
+                g_data.eth_connected = true;
+                strncpy(g_data.eth_ip, g_cfg.static_ip, sizeof(g_data.eth_ip) - 1);
+                g_data.eth_ip[sizeof(g_data.eth_ip) - 1] = '\0';
+                DATA_UNLOCK();
+            }
             xEventGroupSetBits(eth_event_group, ETH_CONNECTED_BIT);
             ESP_LOGI(TAG_LOCAL, "Static IP active on link-up: %s", g_cfg.static_ip);
         }
@@ -78,10 +79,11 @@ static void eth_event_handler(void *arg, esp_event_base_t event_base,
 
     case ETHERNET_EVENT_DISCONNECTED:
         ESP_LOGW(TAG_LOCAL, "Ethernet link down");
-        DATA_LOCK();
-        g_data.eth_connected = false;
-        g_data.eth_ip[0]     = '\0';
-        DATA_UNLOCK();
+        if (DATA_LOCK()) {
+            g_data.eth_connected = false;
+            g_data.eth_ip[0]     = '\0';
+            DATA_UNLOCK();
+        }
         xEventGroupClearBits(eth_event_group, ETH_CONNECTED_BIT);
         break;
 
@@ -106,11 +108,12 @@ static void ip_event_handler(void *arg, esp_event_base_t event_base,
 
     ESP_LOGI(TAG_LOCAL, "Ethernet got IP: %s (hostname: esp32-energy-gateway)", ip_str);
 
-    DATA_LOCK();
-    g_data.eth_connected = true;
-    strncpy(g_data.eth_ip, ip_str, sizeof(g_data.eth_ip) - 1);
-    g_data.eth_ip[sizeof(g_data.eth_ip) - 1] = '\0';
-    DATA_UNLOCK();
+    if (DATA_LOCK()) {
+        g_data.eth_connected = true;
+        strncpy(g_data.eth_ip, ip_str, sizeof(g_data.eth_ip) - 1);
+        g_data.eth_ip[sizeof(g_data.eth_ip) - 1] = '\0';
+        DATA_UNLOCK();
+    }
 
     xEventGroupSetBits(eth_event_group, ETH_CONNECTED_BIT);
 }

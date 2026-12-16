@@ -368,7 +368,7 @@ static void store_hichi_data(const hichi_parsed_t *p)
     float freq = (p->has_freq && p->freq > 10.0f) ? p->freq : DEFAULT_FREQ_HZ;
     int64_t now_ms = esp_timer_get_time() / 1000LL;
 
-    DATA_LOCK();
+    if (!DATA_LOCK()) return;
     g_data.a_voltage    = p_volt[0];
     g_data.a_current    = p_curr[0];
     g_data.a_act_power  = p_act[0];
@@ -427,9 +427,10 @@ static void process_sml_frame(const uint8_t *frame, size_t len)
     if (calc_crc != rx_be && calc_crc != rx_le) {
         ESP_LOGW(TAG, "SML CRC mismatch: calc=0x%04X rx=0x%04X (len=%u)",
                  calc_crc, rx_be, (unsigned)len);
-        DATA_LOCK();
-        g_data.hichi_crc_errors++;
-        DATA_UNLOCK();
+        if (DATA_LOCK()) {
+            g_data.hichi_crc_errors++;
+            DATA_UNLOCK();
+        }
         return;
     }
 

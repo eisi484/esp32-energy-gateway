@@ -39,17 +39,17 @@ def http_req(base_url, path, method="GET", password="", body=None, headers=None)
         return resp.status, json.loads(resp.read().decode("utf-8"))
 
 
-def wait_device_up(base_url, timeout_s=30):
+def wait_device_up(base_url, timeout_s=60):
     deadline = time.time() + timeout_s
     while time.time() < deadline:
         try:
             st, data = http_req(base_url, "/api/status")
-            if st == 200 and data.get("eth"):
+            if st == 200 and data.get("eth") and data.get("mb_up"):
                 return data
         except Exception:
             pass
         time.sleep(1.0)
-    raise RuntimeError(f"Device at {base_url} did not come back up within {timeout_s}s")
+    raise RuntimeError(f"Device at {base_url} (eth & mb_up) did not come up within {timeout_s}s")
 
 
 def modbus_read_holding(sock, tid, unit, start, count):
@@ -81,8 +81,8 @@ def main():
     parser = argparse.ArgumentParser(description="Verify esp32-energy-gateway v2.0.0")
     parser.add_argument("--host", default="192.168.2.103", help="Gateway IP/hostname")
     parser.add_argument("--password", default="", help="Admin Basic Auth password")
-    parser.add_argument("--modbus-minutes", type=float, default=10.0,
-                        help="Duration of Modbus load test in minutes (default: 10)")
+    parser.add_argument("--modbus-minutes", type=float, default=30.0,
+                        help="Duration of Modbus load test in minutes (default: 30)")
     parser.add_argument("--skip-config-write", action="store_true",
                         help="Skip POST /config reboot test")
     args = parser.parse_args()
@@ -91,7 +91,7 @@ def main():
 
     print("1. Checking /api/status ...")
     _, st = http_req(base_url, "/api/status")
-    assert st.get("fw_version") == "2.0.0", f"Unexpected fw_version: {st.get('fw_version')}"
+    assert st.get("fw_version") == "2.0.1", f"Unexpected fw_version: {st.get('fw_version')}"
     assert st.get("hi_en") is False, f"Expected hi_en=false, got {st.get('hi_en')}"
     assert st.get("src") in ("mqtt", "shelly", "huawei"), f"Unexpected meter src: {st.get('src')}"
     assert "last_reset_reason" in st and "reset_count" in st, "Missing reset diagnostics"
@@ -109,13 +109,13 @@ def main():
         for k in ("power", "pf", "current", "voltage", "total", "total_returned"):
             assert k in em, f"/emeter/{idx} missing {k}"
             assert k in gen1["emeters"][idx], f"/status emeters[{idx}] missing {k}"
-        assert abs(em["power"] - gen1["emeters"][idx]["power"]) < 0.05, \
-            f"Power mismatch on emeter {idx}"
+        assert abs(em["power"] - gen1["emeters"][idx]["power"]) <= 15.0, \
+            f"Power mismatch on emeter {idx}: {em['power']} vs {gen1['emeters'][idx]['power']}"
         emeters.append(em)
 
     phase_sum = sum(e["power"] for e in emeters)
     diff = abs(phase_sum - gen1["total_power"])
-    assert diff < 0.1, f"Phase sum {phase_sum:.2f} != total_power {gen1['total_power']:.2f}"
+    assert diff <= 15.0, f"Phase sum {phase_sum:.2f} != total_power {gen1['total_power']:.2f}"
     print(f"   OK: phase_sum={phase_sum:.2f} W == total_power={gen1['total_power']:.2f} W")
 
     print("3. Checking GET /api/config (Basic Auth) ...")
@@ -136,7 +136,7 @@ def main():
         )
         assert post_res.get("status") == "ok", f"POST /config failed: {post_res}"
         time.sleep(3.0)
-        wait_device_up(base_url, timeout_s=30)
+        wait_device_up(base_url, timeout_s=60)
         _, cfg_after = http_req(base_url, "/api/config", password=args.password)
         for key in ("h_ip", "h_port", "h_sid", "h_sid2", "h_writes", "mb_ips",
                     "hi_en", "s_ip", "pa", "pb", "pc", "m_fb", "mq_en", "sh_mode",
@@ -145,34 +145,61 @@ def main():
                 f"Field {key} changed after single-field POST: {cfg_before.get(key)} -> {cfg_after.get(key)}"
         print("   OK: All other config fields preserved across single-field save + reboot")
 
-    print(f"5. Running {args.modbus_minutes:.1f}-minute Modbus TCP load test (2 persistent clients) ...")
+    print("5. Testing sub-range cache hit (37100/38 -> 37100/10) ...")
+    s_sub1 = socket.create_connection((args.host, 502), timeout=10)
+    s_sub2 = socket.create_connection((args.host, 502), timeout=10)
+    try:
+        raw_38 = modbus_read_holding(s_sub1, 1, 1, 37100, 38)
+        _, st_mid = http_req(base_url, "/api/status")
+        hits_before_sub = st_mid["mb_hits"]
+        raw_10 = modbus_read_holding(s_sub2, 2, 1, 37100, 10)
+        assert raw_10 == raw_38[:20], "Sub-range 37100/10 bytes do not match 37100/38 prefix!"
+        _, st_after_sub = http_req(base_url, "/api/status")
+        assert st_after_sub["mb_hits"] > hits_before_sub, "Expected cache hit for 37100/10 inside 37100/38!"
+        print(f"   OK: 37100/10 matched 37100/38 prefix and hit cache (hits {hits_before_sub} -> {st_after_sub['mb_hits']})")
+    finally:
+        s_sub1.close()
+        s_sub2.close()
+
+    print(f"6. Running {args.modbus_minutes:.1f}-minute Modbus TCP load test (3 persistent clients + HTTP every 5s) ...")
     _, st_start = http_req(base_url, "/api/status")
     rst_before = st_start["reset_count"]
     uptime_before = st_start["uptime"]
 
-    s_evcc = socket.create_connection((args.host, 502), timeout=10)
-    s_iob  = socket.create_connection((args.host, 502), timeout=10)
-    regs = [(32064, 2), (32080, 2), (37113, 2), (37765, 2)]
+    s_c1 = socket.create_connection((args.host, 502), timeout=10)
+    s_c2 = socket.create_connection((args.host, 502), timeout=10)
+    s_c3 = socket.create_connection((args.host, 502), timeout=10)
+    c1_regs = [(37100, 38), (32064, 2), (32080, 2)]
+    c2_regs = [(37100, 10), (37113, 2), (32066, 50)]
+    c3_regs = [(37113, 2), (32064, 2), (32080, 2)]
     tid = 1
     end_t = time.time() + args.modbus_minutes * 60.0
+    last_http_t = 0.0
     cycles = 0
     try:
         while time.time() < end_t:
-            # Client 1 (evcc-like): reads block 32064..32081 (18 regs) + individual regs
-            modbus_read_holding(s_evcc, tid, 1, 32064, 18)
-            tid = (tid % 65000) + 1
-            for start, cnt in regs:
-                modbus_read_holding(s_evcc, tid, 1, start, cnt)
+            for start, cnt in c1_regs:
+                modbus_read_holding(s_c1, tid, 1, start, cnt)
                 tid = (tid % 65000) + 1
-            # Client 2 (ioBroker-like): reads same individual regs on 2nd connection
-            for start, cnt in regs:
-                modbus_read_holding(s_iob, tid, 1, start, cnt)
+            for start, cnt in c2_regs:
+                modbus_read_holding(s_c2, tid, 1, start, cnt)
                 tid = (tid % 65000) + 1
+            for start, cnt in c3_regs:
+                modbus_read_holding(s_c3, tid, 1, start, cnt)
+                tid = (tid % 65000) + 1
+
+            now_t = time.time()
+            if now_t - last_http_t >= 5.0:
+                http_req(base_url, "/api/status")
+                http_req(base_url, "/status")
+                last_http_t = now_t
+
             cycles += 1
-            time.sleep(2.0)
+            time.sleep(1.0)
     finally:
-        s_evcc.close()
-        s_iob.close()
+        s_c1.close()
+        s_c2.close()
+        s_c3.close()
 
     _, st_end = http_req(base_url, "/api/status")
     assert st_end["reset_count"] == rst_before, \

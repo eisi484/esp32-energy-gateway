@@ -31,6 +31,7 @@
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_timer.h"
+#include "esp_task_wdt.h"
 
 #include "cJSON.h"
 
@@ -560,7 +561,10 @@ static void shelly_udp_task(void *pvParameters)
         return;
     }
 
+    esp_task_wdt_add(NULL);
+
     for (;;) {
+        esp_task_wdt_reset();
         fd_set rfds;
         FD_ZERO(&rfds);
         int max_fd = -1;

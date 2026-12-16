@@ -435,10 +435,11 @@ static int process_client_packet(int slot, const uint8_t *pkt, size_t pkt_len)
         send_connack(csock, 0); /* Accepted */
         ESP_LOGI(TAG, "Client '%s' connected (slot %d)", s_clients[slot].client_id, slot);
 
-        DATA_LOCK();
-        strncpy(g_data.mqtt_last_client, s_clients[slot].client_id, sizeof(g_data.mqtt_last_client) - 1);
-        g_data.mqtt_last_client[sizeof(g_data.mqtt_last_client) - 1] = '\0';
-        DATA_UNLOCK();
+        if (DATA_LOCK()) {
+            strncpy(g_data.mqtt_last_client, s_clients[slot].client_id, sizeof(g_data.mqtt_last_client) - 1);
+            g_data.mqtt_last_client[sizeof(g_data.mqtt_last_client) - 1] = '\0';
+            DATA_UNLOCK();
+        }
         break;
     }
 
@@ -615,9 +616,10 @@ static void mqtt_broker_task(void *pvParameters)
             }
         }
 
-        DATA_LOCK();
-        g_data.mqtt_clients_count = (uint8_t)active_clients;
-        DATA_UNLOCK();
+        if (DATA_LOCK()) {
+            g_data.mqtt_clients_count = (uint8_t)active_clients;
+            DATA_UNLOCK();
+        }
 
         struct timeval tv = { .tv_sec = 0, .tv_usec = 100000u }; /* 100 ms */
         int res = select(max_fd + 1, &read_fds, NULL, NULL, &tv);
