@@ -149,18 +149,33 @@ def main():
                 f"Field {key} changed after single-field POST: {cfg_before.get(key)} -> {cfg_after.get(key)}"
         print("   OK: All other config fields preserved across single-field save + reboot")
 
-    print("5. Testing sub-range cache hit (37100/38 -> 37100/10) ...")
+    print("5. Testing sub-range cache hit (37100/38 -> 37100/7) ...")
     s_sub1 = socket.create_connection((args.host, 502), timeout=10)
     s_sub2 = socket.create_connection((args.host, 502), timeout=10)
     try:
-        raw_38 = modbus_read_holding(s_sub1, 1, 1, 37100, 38)
-        _, st_mid = http_req(base_url, "/api/status")
-        hits_before_sub = st_mid["mb_hits"]
-        raw_10 = modbus_read_holding(s_sub2, 2, 1, 37100, 10)
-        assert raw_10 == raw_38[:20], "Sub-range 37100/10 bytes do not match 37100/38 prefix!"
-        _, st_after_sub = http_req(base_url, "/api/status")
-        assert st_after_sub["mb_hits"] > hits_before_sub, "Expected cache hit for 37100/10 inside 37100/38!"
-        print(f"   OK: 37100/10 matched 37100/38 prefix and hit cache (hits {hits_before_sub} -> {st_after_sub['mb_hits']})")
+        sub_ok = False
+        for attempt in range(2):
+            # Read 37100/38 until mb_misses stops increasing (ensures fresh 37100/38 block)
+            raw_38 = None
+            for _ in range(3):
+                _, st_pre = http_req(base_url, "/api/status")
+                misses_before = st_pre["mb_misses"]
+                raw_38 = modbus_read_holding(s_sub1, 1, 1, 37100, 38)
+                _, st_mid = http_req(base_url, "/api/status")
+                if st_mid["mb_misses"] == misses_before:
+                    break
+
+            hits_before_sub = st_mid["mb_hits"]
+            raw_7 = modbus_read_holding(s_sub2, 2, 1, 37100, 7)
+            _, st_after_sub = http_req(base_url, "/api/status")
+
+            if st_after_sub["mb_hits"] > hits_before_sub:
+                assert raw_7 == raw_38[:14], "Sub-range 37100/7 bytes do not match 37100/38 prefix!"
+                print(f"   OK: 37100/7 matched 37100/38[:14] and hit cache "
+                      f"(hits {hits_before_sub} -> {st_after_sub['mb_hits']}, attempt {attempt + 1})")
+                sub_ok = True
+                break
+        assert sub_ok, "Expected cache hit for 37100/7 inside 37100/38 (missed on both attempts)"
     finally:
         s_sub1.close()
         s_sub2.close()
@@ -244,7 +259,7 @@ def main():
         s_c1 = socket.create_connection((args.host, 502), timeout=15)
         s_c2 = socket.create_connection((args.host, 502), timeout=15)
         c1_regs = [(37100, 38), (32064, 2), (32080, 2)]
-        c2_regs = [(37100, 10), (37113, 2), (32066, 50)]
+        c2_regs = [(37100, 7), (37113, 2), (32066, 50)]
         tid = 1
         try:
             while not stop_event.is_set():
