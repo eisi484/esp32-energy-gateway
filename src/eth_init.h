@@ -30,3 +30,8 @@ esp_err_t eth_init(void);
  * @return ESP_OK if connected, ESP_ERR_TIMEOUT otherwise
  */
 esp_err_t eth_wait_connected(uint32_t timeout_ms);
+
+/**
+ * @brief Power down the LAN8720 PHY via GPIO16 (call before esp_restart).
+ */
+void eth_phy_power_down(void);

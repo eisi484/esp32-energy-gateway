@@ -342,10 +342,13 @@ static void shelly_client_task(void *pvParameters)
 
 void shelly_client_start(void)
 {
+    TaskHandle_t h = NULL;
     BaseType_t ret = xTaskCreate(shelly_client_task, "shelly_client",
-                                 TASK_STACK_SIZE, NULL, TASK_PRIORITY, NULL);
+                                 TASK_STACK_SIZE, NULL, TASK_PRIORITY, &h);
     if (ret != pdPASS)
         ESP_LOGE(TAG, "Failed to create shelly_client_task");
-    else
+    else {
+        data_store_register_task("shelly_client", h);
         ESP_LOGI(TAG, "shelly_client started");
+    }
 }

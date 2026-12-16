@@ -697,18 +697,20 @@ static void shelly_udp_task(void *pvParameters)
 
 void shelly_udp_server_start(void)
 {
+    TaskHandle_t h = NULL;
     BaseType_t ret = xTaskCreate(
         shelly_udp_task,
         "shelly_udp_task",
         TASK_STACK_BYTES,
         NULL,
         TASK_PRIORITY,
-        NULL
+        &h
     );
 
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "Failed to create shelly_udp_task");
     } else {
+        data_store_register_task("shelly_udp", h);
         ESP_LOGI(TAG, "shelly_udp_task started (port %d)", g_cfg.shelly_udp_port);
     }
 }

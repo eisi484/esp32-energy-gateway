@@ -23,6 +23,8 @@
 #include "esp_netif.h"
 #include "esp_event.h"
 #include "esp_log.h"
+#include "esp_system.h"
+#include "esp_rom_sys.h"
 #include "lwip/ip4_addr.h"
 
 #include "data_store.h"
@@ -186,7 +188,7 @@ esp_err_t eth_init(void)
     /* Set hostname in DHCP */
     esp_netif_set_hostname(s_eth_netif, "esp32-energy-gateway");
 
-    /* ── 2. PHY power-enable GPIO ─────────────────────────────────────── */
+    /* ── 2. PHY power-enable GPIO (clean low-high reset pulse) ────────── */
     gpio_config_t pwr_cfg = {
         .pin_bit_mask = (1ULL << ETH_PHY_POWER_GPIO),
         .mode         = GPIO_MODE_OUTPUT,
@@ -195,8 +197,11 @@ esp_err_t eth_init(void)
         .intr_type    = GPIO_INTR_DISABLE,
     };
     ESP_ERROR_CHECK(gpio_config(&pwr_cfg));
+    ESP_ERROR_CHECK(gpio_set_level(ETH_PHY_POWER_GPIO, 0));
+    vTaskDelay(pdMS_TO_TICKS(20));
     ESP_ERROR_CHECK(gpio_set_level(ETH_PHY_POWER_GPIO, 1));
-    vTaskDelay(pdMS_TO_TICKS(10));
+    vTaskDelay(pdMS_TO_TICKS(20));
+    esp_register_shutdown_handler(eth_phy_power_down);
 
     /* ── 3. MAC ───────────────────────────────────────────────────────── */
     eth_mac_config_t mac_cfg = ETH_MAC_DEFAULT_CONFIG();
@@ -257,4 +262,10 @@ esp_err_t eth_wait_connected(uint32_t timeout_ms)
                                            pdTRUE,
                                            ticks);
     return (bits & ETH_CONNECTED_BIT) ? ESP_OK : ESP_ERR_TIMEOUT;
+}
+
+void eth_phy_power_down(void)
+{
+    gpio_set_level(ETH_PHY_POWER_GPIO, 0);
+    esp_rom_delay_us(20000);
 }

@@ -3,12 +3,14 @@
 #include <stdint.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 
 typedef enum {
     METER_SRC_NONE   = 0,
     METER_SRC_SHELLY = 1,
     METER_SRC_HUAWEI = 2,
     METER_SRC_MQTT   = 3,
+    METER_SRC_HICHI  = 4,
 } meter_source_t;
 
 /**
@@ -72,6 +74,11 @@ typedef struct {
     char     mqtt_last_client[32];
     int64_t  mqtt_last_rx_ms;
 
+    /* ── Hichi IR (SML) Metrics ──────────────────────────────────────── */
+    uint32_t hichi_rx_frames;
+    uint32_t hichi_crc_errors;
+    int64_t  hichi_last_rx_ms;
+
     /* ── System status (for web UI) ──────────────────────────────────── */
     bool    eth_connected;
     char    eth_ip[20];
@@ -86,6 +93,12 @@ void data_store_init(void);
 
 /** Atomically copy current Shelly data snapshot to caller buffer */
 bool data_store_get_shelly_snapshot(shelly_data_snapshot_t *out_snap);
+
+/** Register a task handle for stack high-water mark monitoring in /api/status */
+void data_store_register_task(const char *name, TaskHandle_t handle);
+
+/** Format stack_min_free JSON object for all registered tasks + current task */
+int data_store_get_stack_json(char *buf, size_t max_len);
 
 /** Convenience macros for thread-safe access */
 #define DATA_LOCK()   (xSemaphoreTake(g_data_mutex, pdMS_TO_TICKS(500)) == pdTRUE)

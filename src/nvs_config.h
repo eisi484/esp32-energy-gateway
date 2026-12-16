@@ -3,6 +3,8 @@
 #include <stdbool.h>
 #include "esp_err.h"
 
+#define FW_VERSION "2.0.0"
+
 /**
  * @brief Central gateway configuration stored in NVS flash.
  *        All fields are loaded at boot; changes require reboot.
@@ -17,6 +19,7 @@ typedef struct {
     uint16_t modbus_max_age_ms;   /**< Max age before reporting 0x0B exception (default: 15000) */
     uint8_t  modbus_allow_writes; /**< 0 = reject FC06/16 with exception, 1 = allow whitelisted */
     uint16_t modbus_proxy_port;   /**< Port the ESP32 listens on for Modbus clients */
+    char     modbus_allow_ips[128]; /**< Optional comma-separated IP allowlist (empty = all) */
 
     /* Shelly 3 EM (Gen1) source */
     char     shelly_ip[32];       /**< IP of the real Shelly 3 EM */
@@ -36,6 +39,11 @@ typedef struct {
     char     mqtt_pass[32];       /**< Optional MQTT password */
     uint8_t  shelly_source_mode;  /**< 0 = HTTP polling only, 1 = Hybrid (MQTT primary, HTTP fallback) */
 
+    /* Hichi IR Reader (SML UART) */
+    uint8_t  hichi_enabled;       /**< 1 = use Hichi IR SML reader for Shelly 3EM Pro emulation */
+    int8_t   hichi_rx_gpio;       /**< UART RX GPIO (default: 5 = WT32-ETH01 RXD2) */
+    int8_t   hichi_tx_gpio;       /**< UART TX GPIO (default: 17 = WT32-ETH01 TXD2, -1 = unused) */
+
     /* Security */
     char     admin_password[32];  /**< Legacy admin password (empty if salted hash is used) */
     char     admin_pw_salt[17];   /**< 16-hex character salt (8 bytes) */
@@ -50,6 +58,7 @@ typedef struct {
 
 /** Global config instance, loaded once in app_main before tasks start */
 extern gateway_config_t g_cfg;
+extern uint32_t g_reset_count;
 
 /**
  * @brief Initialize NVS flash and load config into g_cfg.

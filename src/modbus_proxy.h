@@ -20,6 +20,16 @@ void modbus_proxy_start(void);
 int modbus_proxy_get_write_log_json(char *buf, size_t max_len);
 
 /**
+ * @brief Get JSON array of per-client Modbus statistics (IP, reqs, hits, misses).
+ */
+int modbus_proxy_get_clients_json(char *buf, size_t max_len);
+
+/**
+ * @brief Get JSON array of top 10 most frequently requested register ranges.
+ */
+int modbus_proxy_get_top_regs_json(char *buf, size_t max_len);
+
+/**
  * @brief Read DTSU666-H meter telemetry directly from Huawei SDongle or proxy cache.
  * @param out_snap Destination snapshot buffer
  * @return true if valid meter data was read, false otherwise

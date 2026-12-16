@@ -81,9 +81,103 @@ typedef struct {
 static cache_entry_t   s_cache[MAX_CACHE_ENTRIES];
 static SemaphoreHandle_t s_cache_mutex    = NULL;
 static SemaphoreHandle_t s_upstream_mutex = NULL;
+static SemaphoreHandle_t s_stats_mutex    = NULL;
 static int             s_upstream_sock   = -1;
 static int64_t         s_last_upstream_ms = 0;
 static uint16_t        s_upstream_tid     = 0;
+
+/* ── Per-Client & Top Register Range Statistics ──────────────────────────── */
+#define MB_CLIENT_STATS_MAX 8
+#define MB_REG_STATS_MAX    48
+
+typedef struct {
+    char     ip[16];
+    uint32_t reqs;
+    uint32_t hits;
+    uint32_t misses;
+} mb_client_stat_t;
+
+typedef struct {
+    uint16_t start;
+    uint16_t count;
+    uint32_t reqs;
+} mb_reg_stat_t;
+
+static mb_client_stat_t s_client_stats[MB_CLIENT_STATS_MAX];
+static mb_reg_stat_t    s_reg_stats[MB_REG_STATS_MAX];
+
+static void stats_record_request(const char *ip, uint16_t start, uint16_t count, bool hit)
+{
+    if (!s_stats_mutex) return;
+    if (xSemaphoreTake(s_stats_mutex, pdMS_TO_TICKS(50)) != pdTRUE) return;
+
+    if (ip && ip[0] != '\0') {
+        int free_idx = -1, found = -1;
+        for (int i = 0; i < MB_CLIENT_STATS_MAX; i++) {
+            if (s_client_stats[i].ip[0] == '\0') {
+                if (free_idx < 0) free_idx = i;
+            } else if (strcmp(s_client_stats[i].ip, ip) == 0) {
+                found = i;
+                break;
+            }
+        }
+        int idx = (found >= 0) ? found : free_idx;
+        if (idx >= 0) {
+            if (found < 0) {
+                strlcpy(s_client_stats[idx].ip, ip, sizeof(s_client_stats[idx].ip));
+            }
+            s_client_stats[idx].reqs++;
+            if (hit) s_client_stats[idx].hits++;
+            else     s_client_stats[idx].misses++;
+        }
+    }
+
+    int free_r = -1, found_r = -1, min_r = 0;
+    uint32_t min_reqs = UINT32_MAX;
+    for (int i = 0; i < MB_REG_STATS_MAX; i++) {
+        if (s_reg_stats[i].reqs == 0) {
+            if (free_r < 0) free_r = i;
+        } else if (s_reg_stats[i].start == start && s_reg_stats[i].count == count) {
+            found_r = i;
+            break;
+        } else if (s_reg_stats[i].reqs < min_reqs) {
+            min_reqs = s_reg_stats[i].reqs;
+            min_r = i;
+        }
+    }
+    if (found_r >= 0) {
+        s_reg_stats[found_r].reqs++;
+    } else if (free_r >= 0) {
+        s_reg_stats[free_r].start = start;
+        s_reg_stats[free_r].count = count;
+        s_reg_stats[free_r].reqs  = 1;
+    } else {
+        s_reg_stats[min_r].start = start;
+        s_reg_stats[min_r].count = count;
+        s_reg_stats[min_r].reqs  = 1;
+    }
+
+    xSemaphoreGive(s_stats_mutex);
+}
+
+static bool is_client_ip_allowed(const char *ip_str)
+{
+    if (g_cfg.modbus_allow_ips[0] == '\0') return true;
+    const char *p = g_cfg.modbus_allow_ips;
+    while (*p) {
+        while (*p == ' ' || *p == ',' || *p == '\t') p++;
+        if (!*p) break;
+        const char *end = p;
+        while (*end && *end != ',') end++;
+        size_t len = (size_t)(end - p);
+        while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t')) len--;
+        if (len > 0 && len < 32 && strlen(ip_str) == len && strncmp(p, ip_str, len) == 0) {
+            return true;
+        }
+        p = (*end == ',') ? (end + 1) : end;
+    }
+    return false;
+}
 
 /* ── Allowlist definition for Huawei Storage Write Registers ────────────── */
 /*
@@ -451,8 +545,11 @@ static int upstream_transact(uint8_t uid, const uint8_t *req_pdu, size_t req_pdu
 
 static void cache_init(void)
 {
-    s_cache_mutex = xSemaphoreCreateMutex();
+    s_cache_mutex    = xSemaphoreCreateMutex();
     s_upstream_mutex = xSemaphoreCreateMutex();
+    s_stats_mutex    = xSemaphoreCreateMutex();
+    memset(s_client_stats, 0, sizeof(s_client_stats));
+    memset(s_reg_stats, 0, sizeof(s_reg_stats));
 
     for (int i = 0; i < MAX_CACHE_ENTRIES; i++) {
         memset(&s_cache[i], 0, sizeof(cache_entry_t));
@@ -560,11 +657,40 @@ static int fetch_block_upstream(uint8_t uid, uint8_t fc, uint16_t start, uint16_
 }
 
 /**
- * @brief Read registers from cache (stale-while-revalidate + coalescing).
+ * @brief Find a valid cache slot that covers [start .. start+count-1].
+ *        Prefers an exact match; otherwise returns the freshest superset slot.
+ */
+static int cache_find_containing_slot(uint8_t uid, uint8_t fc, uint16_t start, uint16_t count)
+{
+    int best_slot = -1;
+    int64_t best_time = -1;
+    uint32_t req_end = (uint32_t)start + (uint32_t)count;
+
+    for (int i = 0; i < MAX_CACHE_ENTRIES; i++) {
+        if (!s_cache[i].valid || s_cache[i].unit_id != uid || s_cache[i].fc != fc) continue;
+
+        uint32_t ce_start = (uint32_t)s_cache[i].start_addr;
+        uint32_t ce_end   = ce_start + (uint32_t)s_cache[i].count;
+        if (ce_start <= (uint32_t)start && ce_end >= req_end) {
+            if (ce_start == (uint32_t)start && s_cache[i].count == count) {
+                return i; /* Exact match wins immediately */
+            }
+            if (s_cache[i].last_update_ms > best_time) {
+                best_time = s_cache[i].last_update_ms;
+                best_slot = i;
+            }
+        }
+    }
+    return best_slot;
+}
+
+/**
+ * @brief Read registers from cache (sub-range hit + stale-while-revalidate + coalescing).
  */
 static int cache_get_or_fetch(uint8_t uid, uint8_t fc, uint16_t start, uint16_t count,
-                              uint8_t *out_bytes)
+                              uint8_t *out_bytes, bool *out_hit)
 {
+    if (out_hit) *out_hit = false;
     if (count == 0 || count > MAX_REGS_PER_READ) return MB_EXC_ILLEGAL_ADDR;
 
     int64_t now_ms = esp_timer_get_time() / 1000LL;
@@ -573,56 +699,56 @@ static int cache_get_or_fetch(uint8_t uid, uint8_t fc, uint16_t start, uint16_t 
     EventGroupHandle_t wait_evt = NULL;
 
     if (xSemaphoreTake(s_cache_mutex, pdMS_TO_TICKS(200)) == pdTRUE) {
-        slot = cache_find_or_alloc_slot(uid, fc, start, count);
-        s_cache[slot].last_access_ms = now_ms;
-
-        if (s_cache[slot].valid &&
-            s_cache[slot].unit_id == uid &&
-            s_cache[slot].fc == fc &&
-            s_cache[slot].start_addr == start &&
-            s_cache[slot].count == count) {
-
-            int64_t age = now_ms - s_cache[slot].last_update_ms;
+        /* 1. Check for exact OR superset (sub-range) cache hit */
+        int hit_slot = cache_find_containing_slot(uid, fc, start, count);
+        if (hit_slot >= 0) {
+            uint16_t offset = start - s_cache[hit_slot].start_addr;
+            int64_t age = now_ms - s_cache[hit_slot].last_update_ms;
             int64_t eff_ttl = 0, eff_max_age = 0;
             get_effective_cache_policy(start, count, &eff_ttl, &eff_max_age);
 
             /* Fresh Hit */
             if (age <= eff_ttl) {
-                memcpy(out_bytes, s_cache[slot].regs, (size_t)count * 2u);
+                s_cache[hit_slot].last_access_ms = now_ms;
+                memcpy(out_bytes, &s_cache[hit_slot].regs[offset], (size_t)count * 2u);
                 xSemaphoreGive(s_cache_mutex);
                 DATA_LOCK();
                 g_data.mb_cache_hits++;
                 DATA_UNLOCK();
+                if (out_hit) *out_hit = true;
                 return 0;
             }
 
-            /* Stale-while-revalidate Hit: return current data, refresh in background */
+            /* Stale-while-revalidate Hit: return current data, refresh cached block in background */
             if (age <= eff_max_age) {
-                memcpy(out_bytes, s_cache[slot].regs, (size_t)count * 2u);
+                s_cache[hit_slot].last_access_ms = now_ms;
+                memcpy(out_bytes, &s_cache[hit_slot].regs[offset], (size_t)count * 2u);
                 DATA_LOCK();
                 g_data.mb_cache_hits++;
                 DATA_UNLOCK();
+                if (out_hit) *out_hit = true;
 
-                if (!s_cache[slot].fetching) {
-                    s_cache[slot].fetching = true;
-                    xEventGroupClearBits(s_cache[slot].wait_event, COALESCE_BIT_OK | COALESCE_BIT_ERR);
+                if (!s_cache[hit_slot].fetching) {
+                    uint16_t bg_start = s_cache[hit_slot].start_addr;
+                    uint16_t bg_count = s_cache[hit_slot].count;
+                    s_cache[hit_slot].fetching = true;
+                    xEventGroupClearBits(s_cache[hit_slot].wait_event, COALESCE_BIT_OK | COALESCE_BIT_ERR);
                     xSemaphoreGive(s_cache_mutex);
 
-                    /* Try non-blocking background refresh */
                     if (xSemaphoreTake(s_upstream_mutex, 0) == pdTRUE) {
                         uint16_t tmp_regs[MAX_REGS_PER_READ];
-                        int ret = fetch_block_upstream(uid, fc, start, count, tmp_regs);
+                        int ret = fetch_block_upstream(uid, fc, bg_start, bg_count, tmp_regs);
                         if (ret == 0 && xSemaphoreTake(s_cache_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-                            memcpy(s_cache[slot].regs, tmp_regs, (size_t)count * 2u);
-                            s_cache[slot].last_update_ms = esp_timer_get_time() / 1000LL;
-                            s_cache[slot].valid = true;
+                            memcpy(s_cache[hit_slot].regs, tmp_regs, (size_t)bg_count * 2u);
+                            s_cache[hit_slot].last_update_ms = esp_timer_get_time() / 1000LL;
+                            s_cache[hit_slot].valid = true;
                             xSemaphoreGive(s_cache_mutex);
                         }
                         xSemaphoreGive(s_upstream_mutex);
                     }
 
                     if (xSemaphoreTake(s_cache_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-                        s_cache[slot].fetching = false;
+                        s_cache[hit_slot].fetching = false;
                         xSemaphoreGive(s_cache_mutex);
                     }
                 } else {
@@ -632,7 +758,10 @@ static int cache_get_or_fetch(uint8_t uid, uint8_t fc, uint16_t start, uint16_t 
             }
         }
 
-        /* Hard Miss or age > max_age_ms */
+        /* 2. Hard Miss or age > max_age_ms */
+        slot = cache_find_or_alloc_slot(uid, fc, start, count);
+        s_cache[slot].last_access_ms = now_ms;
+
         DATA_LOCK();
         g_data.mb_cache_misses++;
         DATA_UNLOCK();
@@ -738,9 +867,11 @@ static void modbus_server_task(void *arg)
 
     int clients[MODBUS_MAX_CLIENTS];
     int64_t client_activity[MODBUS_MAX_CLIENTS];
+    char    client_ips[MODBUS_MAX_CLIENTS][16];
     for (int i = 0; i < MODBUS_MAX_CLIENTS; i++) {
         clients[i] = -1;
         client_activity[i] = 0;
+        client_ips[i][0] = '\0';
     }
 
     for (;;) {
@@ -766,6 +897,14 @@ static void modbus_server_task(void *arg)
             socklen_t len = sizeof(client_addr);
             int new_sock = accept(listen_sock, (struct sockaddr *)&client_addr, &len);
             if (new_sock >= 0) {
+                char peer_ip[16] = {0};
+                inet_ntoa_r(client_addr.sin_addr, peer_ip, sizeof(peer_ip));
+                if (!is_client_ip_allowed(peer_ip)) {
+                    ESP_LOGW(TAG, "Rejected Modbus client %s (not in IP allowlist)", peer_ip);
+                    close(new_sock);
+                    continue;
+                }
+
                 int slot = -1;
                 for (int i = 0; i < MODBUS_MAX_CLIENTS; i++) {
                     if (clients[i] < 0) { slot = i; break; }
@@ -795,6 +934,7 @@ static void modbus_server_task(void *arg)
 
                 clients[slot] = new_sock;
                 client_activity[slot] = esp_timer_get_time() / 1000LL;
+                strlcpy(client_ips[slot], peer_ip, sizeof(client_ips[slot]));
 
                 DATA_LOCK();
                 g_data.mb_client_count++;
@@ -856,7 +996,9 @@ static void modbus_server_task(void *arg)
                 uint16_t count = ((uint16_t)body[4] << 8) | body[5];
 
                 uint8_t reg_bytes[MAX_REGS_PER_READ * 2u];
-                int exc = cache_get_or_fetch(uid, fc, start, count, reg_bytes);
+                bool was_hit = false;
+                int exc = cache_get_or_fetch(uid, fc, start, count, reg_bytes, &was_hit);
+                stats_record_request(client_ips[i], start, count, was_hit);
                 if (exc != 0) {
                     send_modbus_exception(csock, tid, uid, fc, (uint8_t)exc);
                 } else {
@@ -992,7 +1134,9 @@ void modbus_proxy_start(void)
 {
     cache_init();
 
-    xTaskCreate(modbus_server_task, "mb_server", 6144u, NULL, 5u, NULL);
+    TaskHandle_t h = NULL;
+    xTaskCreate(modbus_server_task, "mb_server", 8192u, NULL, 5u, &h);
+    data_store_register_task("mb_server", h);
     ESP_LOGI(TAG, "Modbus proxy started (TTL=%ums, MaxAge=%ums, Writes=%s)",
              g_cfg.modbus_cache_ms, g_cfg.modbus_max_age_ms,
              g_cfg.modbus_allow_writes ? "ALLOWLIST" : "DISABLED");
@@ -1030,7 +1174,7 @@ bool modbus_proxy_read_meter(shelly_data_snapshot_t *out_snap)
     if (g_cfg.huawei_ip[0] == '\0' || strcmp(g_cfg.huawei_ip, "0.0.0.0") == 0) return false;
 
     uint8_t b[38 * 2]; /* 76 bytes for 38 registers 37100..37137 */
-    int exc = cache_get_or_fetch(g_cfg.huawei_slave_id, MB_FC_READ_HOLDING, 37100, 38, b);
+    int exc = cache_get_or_fetch(g_cfg.huawei_slave_id, MB_FC_READ_HOLDING, 37100, 38, b, NULL);
     if (exc != 0) {
         return false;
     }
@@ -1138,4 +1282,78 @@ bool modbus_proxy_read_meter(shelly_data_snapshot_t *out_snap)
     DATA_UNLOCK();
 
     return true;
+}
+
+int modbus_proxy_get_clients_json(char *buf, size_t max_len)
+{
+    if (!buf || max_len < 3) return 0;
+    size_t pos = 0;
+    pos += snprintf(buf + pos, max_len - pos, "[");
+
+    if (s_stats_mutex && xSemaphoreTake(s_stats_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        bool first = true;
+        for (int i = 0; i < MB_CLIENT_STATS_MAX; i++) {
+            if (s_client_stats[i].ip[0] == '\0') continue;
+            if (pos + 80 >= max_len) break;
+            pos += snprintf(buf + pos, max_len - pos,
+                "%s{\"ip\":\"%s\",\"reqs\":%lu,\"hits\":%lu,\"misses\":%lu}",
+                first ? "" : ",",
+                s_client_stats[i].ip,
+                (unsigned long)s_client_stats[i].reqs,
+                (unsigned long)s_client_stats[i].hits,
+                (unsigned long)s_client_stats[i].misses);
+            first = false;
+        }
+        xSemaphoreGive(s_stats_mutex);
+    }
+
+    if (pos + 2 <= max_len) {
+        buf[pos++] = ']';
+        buf[pos] = '\0';
+    }
+    return (int)pos;
+}
+
+int modbus_proxy_get_top_regs_json(char *buf, size_t max_len)
+{
+    if (!buf || max_len < 3) return 0;
+    size_t pos = 0;
+    pos += snprintf(buf + pos, max_len - pos, "[");
+
+    mb_reg_stat_t top[10];
+    int top_cnt = 0;
+
+    if (s_stats_mutex && xSemaphoreTake(s_stats_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        mb_reg_stat_t copy[MB_REG_STATS_MAX];
+        memcpy(copy, s_reg_stats, sizeof(copy));
+        xSemaphoreGive(s_stats_mutex);
+
+        for (int k = 0; k < 10; k++) {
+            int best = -1;
+            uint32_t best_reqs = 0;
+            for (int i = 0; i < MB_REG_STATS_MAX; i++) {
+                if (copy[i].reqs > best_reqs) {
+                    best_reqs = copy[i].reqs;
+                    best = i;
+                }
+            }
+            if (best < 0) break;
+            top[top_cnt++] = copy[best];
+            copy[best].reqs = 0;
+        }
+    }
+
+    for (int i = 0; i < top_cnt; i++) {
+        if (pos + 64 >= max_len) break;
+        pos += snprintf(buf + pos, max_len - pos,
+            "%s{\"start\":%u,\"count\":%u,\"reqs\":%lu}",
+            (i == 0) ? "" : ",",
+            top[i].start, top[i].count, (unsigned long)top[i].reqs);
+    }
+
+    if (pos + 2 <= max_len) {
+        buf[pos++] = ']';
+        buf[pos] = '\0';
+    }
+    return (int)pos;
 }

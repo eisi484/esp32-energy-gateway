@@ -1,4 +1,5 @@
 #include <string.h>
+#include <stdio.h>
 #include "data_store.h"
 
 gateway_data_t    g_data;
@@ -56,4 +57,41 @@ bool data_store_get_shelly_snapshot(shelly_data_snapshot_t *out_snap) {
 
     DATA_UNLOCK();
     return true;
+}
+
+#define MAX_MONITORED_TASKS 8
+typedef struct {
+    const char  *name;
+    TaskHandle_t handle;
+} task_mon_t;
+static task_mon_t s_tasks[MAX_MONITORED_TASKS];
+static int        s_task_count = 0;
+
+void data_store_register_task(const char *name, TaskHandle_t handle)
+{
+    if (!name || !handle) return;
+    if (s_task_count < MAX_MONITORED_TASKS) {
+        s_tasks[s_task_count].name   = name;
+        s_tasks[s_task_count].handle = handle;
+        s_task_count++;
+    }
+}
+
+int data_store_get_stack_json(char *buf, size_t max_len)
+{
+    if (!buf || max_len < 3) return 0;
+    size_t pos = 0;
+    buf[pos++] = '{';
+    for (int i = 0; i < s_task_count; i++) {
+        if (!s_tasks[i].handle) continue;
+        UBaseType_t min_free = uxTaskGetStackHighWaterMark(s_tasks[i].handle);
+        if (pos + 40 >= max_len) break;
+        pos += snprintf(buf + pos, max_len - pos, "%s\"%s\":%lu",
+                        (i == 0) ? "" : ",", s_tasks[i].name, (unsigned long)min_free);
+    }
+    if (pos + 2 <= max_len) {
+        buf[pos++] = '}';
+        buf[pos]   = '\0';
+    }
+    return (int)pos;
 }

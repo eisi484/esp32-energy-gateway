@@ -237,6 +237,9 @@ static void handle_shelly_telemetry(const char *topic, const char *payload)
     const char *em_str = strstr(topic, "/emeter/");
     if (!em_str) return;
 
+    /* When Hichi IR is enabled, it is the exclusive meter source for Shelly 3EM Pro emulation */
+    if (g_cfg.hichi_enabled) return;
+
     em_str += 8; /* points to index char: '0', '1', or '2' */
     if (*em_str < '0' || *em_str > '2') return;
     int em_idx = *em_str - '0';
@@ -729,6 +732,8 @@ static void mqtt_broker_task(void *pvParameters)
 void mqtt_broker_start(void)
 {
     s_broker_mutex = xSemaphoreCreateMutex();
-    xTaskCreate(mqtt_broker_task, "mqtt_broker", TASK_STACK_SIZE, NULL, TASK_PRIORITY, NULL);
+    TaskHandle_t h = NULL;
+    xTaskCreate(mqtt_broker_task, "mqtt_broker", TASK_STACK_SIZE, NULL, TASK_PRIORITY, &h);
+    data_store_register_task("mqtt_broker", h);
     ESP_LOGI(TAG, "MQTT broker task launched (port %u)", g_cfg.mqtt_broker_port);
 }

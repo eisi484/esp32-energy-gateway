@@ -28,6 +28,8 @@
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_system.h"
+#include "eth_init.h"
 #include "esp_timer.h"
 #include "esp_netif.h"
 #include "esp_ota_ops.h"
@@ -54,7 +56,25 @@
 static void reboot_timer_cb(TimerHandle_t xTimer)
 {
     (void)xTimer;
+    eth_phy_power_down();
     esp_restart();
+}
+
+static const char *reset_reason_to_str(esp_reset_reason_t r)
+{
+    switch (r) {
+    case ESP_RST_POWERON:   return "POWERON";
+    case ESP_RST_EXT:       return "EXT";
+    case ESP_RST_SW:        return "SW";
+    case ESP_RST_PANIC:     return "PANIC";
+    case ESP_RST_INT_WDT:   return "INT_WDT";
+    case ESP_RST_TASK_WDT:  return "TASK_WDT";
+    case ESP_RST_WDT:       return "WDT";
+    case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+    case ESP_RST_BROWNOUT:  return "BROWNOUT";
+    case ESP_RST_SDIO:      return "SDIO";
+    default:                return "UNKNOWN";
+    }
 }
 
 static void schedule_reboot(uint32_t delay_ms)
@@ -267,6 +287,19 @@ static const char HTML_FORM_TMPL[] =
 "<option value=\"1\" %s>1: Beobachtungsmodus (Schreibversuche nur loggen, nicht senden)</option>"
 "<option value=\"2\" %s>2: Aktiviert (Huawei Speicher-Allowlist)</option>"
 "</select>"
+"<label style=\"margin-top:8px\">Modbus IP-Allowlist (kommagetrennt, leer = alle erlaubt)</label>"
+"<input type=\"text\" name=\"mb_ips\" value=\"%s\" placeholder=\"z.B. 192.168.2.211,192.168.2.58\">"
+
+"<h2>&#128225; Hichi IR-Lesekopf (SML / UART)</h2>"
+"<label>Hichi als Zählerquelle (ersetzt Shelly 3 EM &amp; Huawei Meter)</label>"
+"<select name=\"hi_en\">"
+"<option value=\"1\" %s>1: Aktiviert (Hichi SML primär &amp; exklusiv)</option>"
+"<option value=\"0\" %s>0: Deaktiviert (Shelly 3 EM / Huawei Fallback)</option>"
+"</select>"
+"<div class=\"row\">"
+"<div><label>RX GPIO (Standard: 5 = RXD2)</label><input type=\"number\" name=\"hi_rx\" value=\"%d\" min=\"0\" max=\"39\"></div>"
+"<div><label>TX GPIO (Standard: 17 = TXD2, -1=aus)</label><input type=\"number\" name=\"hi_tx\" value=\"%d\" min=\"-1\" max=\"39\"></div>"
+"</div>"
 
 "<h2>&#9889; Shelly 3 EM (Gen1)</h2>"
 "<label>IP-Adresse</label><input type=\"text\" name=\"s_ip\" value=\"%s\" required>"
@@ -331,15 +364,18 @@ static const char HTML_STATIC_FOOT[] =
 "function upd(){"
 "fetch('/api/status').then(r=>r.json()).then(d=>{"
 "let srcTag='<span class=err>Kein Zähler</span>';"
-"if(d.src==='mqtt')srcTag='<span class=ok style=\"color:#0dcaf0\">&#9889; Shelly 3 EM (MQTT Push, &lt; 10ms)</span>';"
+"if(d.src==='hichi')srcTag='<span class=ok style=\"color:#198754\">&#9889; Hichi IR-Lesekopf (SML UART)</span>';"
+"else if(d.src==='mqtt')srcTag='<span class=ok style=\"color:#0dcaf0\">&#9889; Shelly 3 EM (MQTT Push, &lt; 10ms)</span>';"
 "else if(d.src==='shelly')srcTag='<span class=ok>&#10003; Shelly 3 EM (HTTP Poll)</span>';"
 "else if(d.src==='huawei')srcTag='<span class=ok style=\"color:#e0a800\">&#9888; Huawei DTSU666-H (Fallback aktiv)</span>';"
 "document.getElementById('st').innerHTML="
-"'<b>Ethernet IP:</b> '+(d.eth?'<span class=ok>'+d.ip+'</span>':'<span class=err>Getrennt</span>')+'<br>'"
+"'<b>Firmware:</b> v'+(d.fw_version||'?')+' | <b>Reset:</b> '+(d.last_reset_reason||'?')+' (#'+(d.reset_count||0)+')<br>'"
+"+'<b>Ethernet IP:</b> '+(d.eth?'<span class=ok>'+d.ip+'</span>':'<span class=err>Getrennt</span>')+'<br>'"
 "+'<b>Hostname:</b> esp32-energy-gateway (DHCP)<br>'"
 "+'<b>Zähler-Quelle:</b> '+srcTag+'<br>'"
+"+(d.hi_en?'<b>Hichi IR (SML):</b> '+(d.hi_frames>0?'<span class=ok>'+d.hi_frames+' Frames</span> ('+d.hi_age+' ms, CRC-Err: '+d.hi_crc+')':'<span class=err>Warte auf SML-Daten... (CRC-Err: '+d.hi_crc+')</span>')+'<br>':'')"
 "+'<b>MQTT Broker (:1883):</b> '+(d.mq_clients>0?'<span class=ok>'+d.mq_clients+' Client(s) verbunden</span>':'<span style=\"color:#6c757d\">Warte auf Verbindung (0 Clients)</span>')+(d.mq_cli?' | Letzter: '+d.mq_cli+' ('+Math.round(d.mq_age/1000)+'s, '+d.mq_msgs+' msgs)': '')+'<br>'"
-"+'<b>Shelly 3 EM:</b> '+(d.sh_ok?'<span class=ok>&#10003; Erreichbar ('+d.sh_age+' ms)</span>':'<span class=err>&#10007; Nicht erreichbar ('+(d.sh_err||'Fehler')+')</span>')+'<br>'"
+"+'<b>Zähler-Status:</b> '+(d.sh_ok?'<span class=ok>&#10003; Gültig ('+d.sh_age+' ms)</span>':'<span class=err>&#10007; Keine gültigen Daten ('+(d.sh_err||'Warte')+')</span>')+'<br>'"
 "+'<b>SDongle Upstream:</b> '+(d.mb_up?'<span class=ok>&#10003; Verbunden</span>':'<span class=err>&#10007; Getrennt '+(d.mb_err?'('+d.mb_err+')':'')+'</span>')+'<br>'"
 "+'<b>Modbus Clients:</b> '+d.mb_clients+' | <b>Cache Hits:</b> '+d.mb_hits+' | <b>Misses:</b> '+d.mb_misses+'<br>'"
 "+'<b>Marstek / Shelly UDP:</b> '+d.udp_rx+' empf / '+d.udp_tx+' ges (CT: '+d.udp_ct+', RPC: '+d.udp_rpc+')'+(d.udp_cli?' | Letzter: '+d.udp_cli+' ('+d.udp_proto+', '+Math.round(d.udp_age/1000)+'s)': '')+'<br>'"
@@ -467,16 +503,17 @@ static esp_err_t handler_config_get(httpd_req_t *req)
     httpd_resp_sendstr_chunk(req, tab_nav);
 
     /* 4. Tab 1: Config Form */
-    char *form_buf = malloc(5120);
+    char *form_buf = malloc(6144);
     if (!form_buf) {
         httpd_resp_sendstr_chunk(req, NULL);
         return ESP_FAIL;
     }
 
     /* Escape all string variables to prevent HTML/attribute injection */
-    char esc_h_ip[64], esc_s_ip[64], esc_s_usr[64], esc_s_pwd[64], esc_sip[64], esc_sgw[64], esc_snm[64];
+    char esc_h_ip[64], esc_mb_ips[256], esc_s_ip[64], esc_s_usr[64], esc_s_pwd[64], esc_sip[64], esc_sgw[64], esc_snm[64];
     char esc_mq_usr[64], esc_mq_pwd[64];
     html_escape(g_cfg.huawei_ip, esc_h_ip, sizeof(esc_h_ip));
+    html_escape(g_cfg.modbus_allow_ips, esc_mb_ips, sizeof(esc_mb_ips));
     html_escape(g_cfg.shelly_ip, esc_s_ip, sizeof(esc_s_ip));
     html_escape(g_cfg.shelly_user, esc_s_usr, sizeof(esc_s_usr));
     html_escape(g_cfg.shelly_pass, esc_s_pwd, sizeof(esc_s_pwd));
@@ -487,7 +524,7 @@ static esp_err_t handler_config_get(httpd_req_t *req)
     html_escape(g_cfg.static_nm, esc_snm, sizeof(esc_snm));
 
 #define S(val, idx) ((val) == (idx) ? "selected" : "")
-    int form_len = snprintf(form_buf, 5120, HTML_FORM_TMPL,
+    int form_len = snprintf(form_buf, 6144, HTML_FORM_TMPL,
         is_first_setup ? "active" : "",
         esc_h_ip,
         g_cfg.huawei_port,
@@ -498,6 +535,10 @@ static esp_err_t handler_config_get(httpd_req_t *req)
         S(g_cfg.modbus_allow_writes, 0),
         S(g_cfg.modbus_allow_writes, 1),
         S(g_cfg.modbus_allow_writes, 2),
+        esc_mb_ips,
+        S(g_cfg.hichi_enabled, 1), S(g_cfg.hichi_enabled, 0),
+        (int)g_cfg.hichi_rx_gpio,
+        (int)g_cfg.hichi_tx_gpio,
         esc_s_ip,
         esc_s_usr,
         esc_s_pwd,
@@ -519,7 +560,7 @@ static esp_err_t handler_config_get(httpd_req_t *req)
     );
 #undef S
 
-    if (form_len < 0 || (size_t)form_len >= 5120) {
+    if (form_len < 0 || (size_t)form_len >= 6144) {
         ESP_LOGE(TAG, "form_buf buffer overflow or error: %d", form_len);
         free(form_buf);
         httpd_resp_send_500(req);
@@ -567,14 +608,25 @@ static esp_err_t handler_config_post(httpd_req_t *req)
 
 #define GET_STR(j, key, dst) do { \
     cJSON *_x = cJSON_GetObjectItemCaseSensitive(j, key); \
-    if (cJSON_IsString(_x) && _x->valuestring[0]) strncpy(dst, _x->valuestring, sizeof(dst)-1); \
+    if (cJSON_IsString(_x) && _x->valuestring[0]) { \
+        strlcpy(dst, _x->valuestring, sizeof(dst)); \
+    } \
+} while(0)
+
+#define GET_STR_OPT(j, key, dst) do { \
+    cJSON *_x = cJSON_GetObjectItemCaseSensitive(j, key); \
+    if (cJSON_IsString(_x)) { \
+        strlcpy(dst, _x->valuestring, sizeof(dst)); \
+    } \
 } while(0)
 
 #define GET_INT(j, key, dst, min_v, max_v) do { \
     cJSON *_x = cJSON_GetObjectItemCaseSensitive(j, key); \
+    if (!_x) break; \
     int _v = 0; \
     if (cJSON_IsNumber(_x)) _v = (int)_x->valuedouble; \
-    else if (cJSON_IsString(_x)) _v = atoi(_x->valuestring); \
+    else if (cJSON_IsString(_x) && _x->valuestring[0]) _v = atoi(_x->valuestring); \
+    else break; \
     if (_v >= (min_v) && _v <= (max_v)) dst = _v; \
 } while(0)
 
@@ -585,10 +637,15 @@ static esp_err_t handler_config_post(httpd_req_t *req)
     GET_INT(json, "h_cache", new_cfg.modbus_cache_ms, 1000, 60000);
     GET_INT(json, "h_maxage", new_cfg.modbus_max_age_ms, 3000, 60000);
     GET_INT(json, "h_writes", new_cfg.modbus_allow_writes, 0, 2);
+    GET_STR_OPT(json, "mb_ips", new_cfg.modbus_allow_ips);
+
+    GET_INT(json, "hi_en", new_cfg.hichi_enabled, 0, 1);
+    GET_INT(json, "hi_rx", new_cfg.hichi_rx_gpio, 0, 39);
+    GET_INT(json, "hi_tx", new_cfg.hichi_tx_gpio, -1, 39);
 
     GET_STR(json, "s_ip", new_cfg.shelly_ip);
-    GET_STR(json, "s_usr", new_cfg.shelly_user);
-    GET_STR(json, "s_pwd", new_cfg.shelly_pass);
+    GET_STR_OPT(json, "s_usr", new_cfg.shelly_user);
+    GET_STR_OPT(json, "s_pwd", new_cfg.shelly_pass);
     GET_INT(json, "s_poll", new_cfg.shelly_poll_ms, 500, 10000);
     GET_INT(json, "pa", new_cfg.phase_map[0], 0, 2);
     GET_INT(json, "pb", new_cfg.phase_map[1], 0, 2);
@@ -597,8 +654,8 @@ static esp_err_t handler_config_post(httpd_req_t *req)
 
     GET_INT(json, "mq_en", new_cfg.mqtt_broker_enabled, 0, 1);
     GET_INT(json, "sh_mode", new_cfg.shelly_source_mode, 0, 1);
-    GET_STR(json, "mq_usr", new_cfg.mqtt_user);
-    GET_STR(json, "mq_pwd", new_cfg.mqtt_pass);
+    GET_STR_OPT(json, "mq_usr", new_cfg.mqtt_user);
+    GET_STR_OPT(json, "mq_pwd", new_cfg.mqtt_pass);
 
     /* Password update: compute salted SHA-256 hash */
     cJSON *pw_item = cJSON_GetObjectItemCaseSensitive(json, "adm_pw");
@@ -617,18 +674,23 @@ static esp_err_t handler_config_post(httpd_req_t *req)
         new_cfg.admin_password[0] = '\0';
     }
 
-    /* Network validation */
+    /* Network validation: only update fields that are actually present in JSON */
     cJSON *dhcp_item = cJSON_GetObjectItemCaseSensitive(json, "dhcp");
-    int dhcp_val = 1;
-    if (cJSON_IsNumber(dhcp_item)) dhcp_val = (int)dhcp_item->valuedouble;
-    else if (cJSON_IsString(dhcp_item)) dhcp_val = atoi(dhcp_item->valuestring);
-    new_cfg.use_static_ip = (dhcp_val == 0) ? 1 : 0;
+    cJSON *sip_item  = cJSON_GetObjectItemCaseSensitive(json, "sip");
+    cJSON *sgw_item  = cJSON_GetObjectItemCaseSensitive(json, "sgw");
+    cJSON *snm_item  = cJSON_GetObjectItemCaseSensitive(json, "snm");
+    if (dhcp_item) {
+        int dhcp_val = 1;
+        if (cJSON_IsNumber(dhcp_item)) dhcp_val = (int)dhcp_item->valuedouble;
+        else if (cJSON_IsString(dhcp_item) && dhcp_item->valuestring[0]) dhcp_val = atoi(dhcp_item->valuestring);
+        new_cfg.use_static_ip = (dhcp_val == 0) ? 1 : 0;
+    }
+    GET_STR(json, "sip", new_cfg.static_ip);
+    GET_STR(json, "sgw", new_cfg.static_gw);
+    GET_STR(json, "snm", new_cfg.static_nm);
 
-    if (new_cfg.use_static_ip) {
+    if (new_cfg.use_static_ip && (dhcp_item || sip_item || sgw_item || snm_item)) {
         esp_netif_ip_info_t chk;
-        GET_STR(json, "sip", new_cfg.static_ip);
-        GET_STR(json, "sgw", new_cfg.static_gw);
-        GET_STR(json, "snm", new_cfg.static_nm);
         if (esp_netif_str_to_ip4(new_cfg.static_ip, &chk.ip) != ESP_OK ||
             esp_netif_str_to_ip4(new_cfg.static_gw, &chk.gw) != ESP_OK ||
             esp_netif_str_to_ip4(new_cfg.static_nm, &chk.netmask) != ESP_OK) {
@@ -638,6 +700,7 @@ static esp_err_t handler_config_post(httpd_req_t *req)
     }
 
 #undef GET_STR
+#undef GET_STR_OPT
 #undef GET_INT
 
     cJSON_Delete(json);
@@ -781,39 +844,130 @@ static esp_err_t handler_api_status_get(httpd_req_t *req)
     strncpy(mq_cli, g_data.mqtt_last_client, sizeof(mq_cli) - 1);
     mq_cli[sizeof(mq_cli) - 1] = '\0';
     int64_t mq_age = (g_data.mqtt_last_rx_ms > 0 && now_ms >= g_data.mqtt_last_rx_ms) ? (now_ms - g_data.mqtt_last_rx_ms) : -1;
+
+    uint32_t hi_frames = g_data.hichi_rx_frames;
+    uint32_t hi_crc    = g_data.hichi_crc_errors;
+    int64_t  hi_age    = (g_data.hichi_last_rx_ms > 0 && now_ms >= g_data.hichi_last_rx_ms) ? (now_ms - g_data.hichi_last_rx_ms) : -1;
     DATA_UNLOCK();
 
     const char *src_str = "none";
     if (sh_ok) {
-        if (snap.active_meter_source == METER_SRC_MQTT) src_str = "mqtt";
+        if (snap.active_meter_source == METER_SRC_HICHI) src_str = "hichi";
+        else if (snap.active_meter_source == METER_SRC_MQTT) src_str = "mqtt";
         else if (snap.active_meter_source == METER_SRC_HUAWEI) src_str = "huawei";
         else src_str = "shelly";
     }
 
-    char buf[1280];
-    int len = snprintf(buf, sizeof(buf),
-        "{\"eth\":%s,\"ip\":\"%s\","
+    char *mb_clients_json = malloc(768);
+    char *mb_top_json     = malloc(768);
+    char *stack_json      = malloc(256);
+    char *buf             = malloc(4096);
+    if (!mb_clients_json || !mb_top_json || !stack_json || !buf) {
+        free(mb_clients_json);
+        free(mb_top_json);
+        free(stack_json);
+        free(buf);
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+
+    modbus_proxy_get_clients_json(mb_clients_json, 768);
+    modbus_proxy_get_top_regs_json(mb_top_json, 768);
+    data_store_get_stack_json(stack_json, 256);
+    const char *rst_str = reset_reason_to_str(esp_reset_reason());
+
+    int len = snprintf(buf, 4096,
+        "{\"fw_version\":\"%s\",\"last_reset_reason\":\"%s\",\"reset_count\":%lu,"
+        "\"eth\":%s,\"ip\":\"%s\","
         "\"src\":\"%s\",\"sh_ok\":%s,\"sh_err\":\"%s\",\"sh_age\":%lld,"
+        "\"hi_en\":%s,\"hi_frames\":%lu,\"hi_crc\":%lu,\"hi_age\":%lld,"
         "\"mb_up\":%s,\"mb_err\":\"%s\",\"mb_clients\":%u,\"mb_hits\":%lu,\"mb_misses\":%lu,"
+        "\"mb_clients_stats\":%s,\"mb_top_regs\":%s,"
         "\"udp_rx\":%lu,\"udp_tx\":%lu,\"udp_ct\":%lu,\"udp_rpc\":%lu,"
         "\"udp_cli\":\"%s\",\"udp_proto\":\"%s\",\"udp_age\":%lld,"
         "\"mq_clients\":%u,\"mq_msgs\":%lu,\"mq_cli\":\"%s\",\"mq_age\":%lld,"
+        "\"stack_min_free\":%s,"
         "\"heap\":%lu,\"uptime\":%lu}",
+        FW_VERSION, rst_str, (unsigned long)g_reset_count,
         eth_connected ? "true" : "false", eth_ip,
         src_str,
         sh_ok ? "true" : "false", sh_err, (long long)sh_age,
+        g_cfg.hichi_enabled ? "true" : "false",
+        (unsigned long)hi_frames, (unsigned long)hi_crc, (long long)hi_age,
         mb_up ? "true" : "false", mb_err, mb_clients,
         (unsigned long)mb_hits, (unsigned long)mb_misses,
+        mb_clients_json, mb_top_json,
         (unsigned long)udp_rx, (unsigned long)udp_tx, (unsigned long)udp_ct, (unsigned long)udp_rpc,
         udp_cli, udp_proto, (long long)udp_age,
         mq_clients, (unsigned long)mq_msgs, mq_cli, (long long)mq_age,
+        stack_json,
         (unsigned long)esp_get_free_heap_size(),
         (unsigned long)(now_ms / 1000LL)
     );
-    if (len >= (int)sizeof(buf)) len = sizeof(buf) - 1;
+    if (len >= 4096) len = 4095;
 
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, buf, len);
+    free(mb_clients_json);
+    free(mb_top_json);
+    free(stack_json);
+    free(buf);
+    return ESP_OK;
+}
+
+static esp_err_t handler_api_config_get(httpd_req_t *req)
+{
+    if (!check_auth(req)) return send_unauthorized(req);
+
+    cJSON *root = cJSON_CreateObject();
+    if (!root) { httpd_resp_send_500(req); return ESP_FAIL; }
+
+    cJSON_AddStringToObject(root, "fw_version", FW_VERSION);
+    cJSON_AddStringToObject(root, "h_ip", g_cfg.huawei_ip);
+    cJSON_AddNumberToObject(root, "h_port", g_cfg.huawei_port);
+    cJSON_AddNumberToObject(root, "h_sid", g_cfg.huawei_slave_id);
+    cJSON_AddNumberToObject(root, "h_sid2", g_cfg.huawei_slave_id_2);
+    cJSON_AddNumberToObject(root, "h_cache", g_cfg.modbus_cache_ms);
+    cJSON_AddNumberToObject(root, "h_maxage", g_cfg.modbus_max_age_ms);
+    cJSON_AddNumberToObject(root, "h_writes", g_cfg.modbus_allow_writes);
+    cJSON_AddNumberToObject(root, "mb_port", g_cfg.modbus_proxy_port);
+    cJSON_AddStringToObject(root, "mb_ips", g_cfg.modbus_allow_ips);
+
+    cJSON_AddNumberToObject(root, "hi_en", g_cfg.hichi_enabled);
+    cJSON_AddNumberToObject(root, "hi_rx", g_cfg.hichi_rx_gpio);
+    cJSON_AddNumberToObject(root, "hi_tx", g_cfg.hichi_tx_gpio);
+
+    cJSON_AddStringToObject(root, "s_ip", g_cfg.shelly_ip);
+    cJSON_AddStringToObject(root, "s_usr", g_cfg.shelly_user);
+    cJSON_AddStringToObject(root, "s_pwd", g_cfg.shelly_pass[0] ? "***" : "");
+    cJSON_AddNumberToObject(root, "s_poll", g_cfg.shelly_poll_ms);
+    cJSON_AddNumberToObject(root, "pa", g_cfg.phase_map[0]);
+    cJSON_AddNumberToObject(root, "pb", g_cfg.phase_map[1]);
+    cJSON_AddNumberToObject(root, "pc", g_cfg.phase_map[2]);
+    cJSON_AddNumberToObject(root, "m_fb", g_cfg.meter_fallback_enabled);
+
+    cJSON_AddNumberToObject(root, "udp_port", g_cfg.shelly_udp_port);
+    cJSON_AddNumberToObject(root, "mq_en", g_cfg.mqtt_broker_enabled);
+    cJSON_AddNumberToObject(root, "mq_port", g_cfg.mqtt_broker_port);
+    cJSON_AddNumberToObject(root, "sh_mode", g_cfg.shelly_source_mode);
+    cJSON_AddStringToObject(root, "mq_usr", g_cfg.mqtt_user);
+    cJSON_AddStringToObject(root, "mq_pwd", g_cfg.mqtt_pass[0] ? "***" : "");
+
+    bool has_adm = (g_cfg.admin_pw_hash[0] != '\0' || g_cfg.admin_password[0] != '\0');
+    cJSON_AddStringToObject(root, "adm_pw", has_adm ? "***" : "");
+
+    cJSON_AddNumberToObject(root, "dhcp", g_cfg.use_static_ip ? 0 : 1);
+    cJSON_AddStringToObject(root, "sip", g_cfg.static_ip);
+    cJSON_AddStringToObject(root, "sgw", g_cfg.static_gw);
+    cJSON_AddStringToObject(root, "snm", g_cfg.static_nm);
+
+    char *json_str = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!json_str) { httpd_resp_send_500(req); return ESP_FAIL; }
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, json_str, HTTPD_RESP_USE_STRLEN);
+    free(json_str);
     return ESP_OK;
 }
 
@@ -1058,7 +1212,11 @@ static esp_err_t handler_shelly_get_status_get(httpd_req_t *req)
 static esp_err_t handler_gen1_status_get(httpd_req_t *req)
 {
     shelly_data_snapshot_t snap;
-    if (!data_store_get_shelly_snapshot(&snap) || !snap.shelly_valid) {
+    int64_t now_ms = esp_timer_get_time() / 1000LL;
+    bool fresh = data_store_get_shelly_snapshot(&snap) && snap.shelly_valid &&
+                 (now_ms >= snap.shelly_last_update_ms) &&
+                 ((now_ms - snap.shelly_last_update_ms) <= 10000LL);
+    if (!fresh) {
         httpd_resp_set_status(req, "503 Service Unavailable");
         httpd_resp_set_type(req, "application/json");
         httpd_resp_send(req, "{\"error\":\"Sensor data unavailable\"}", HTTPD_RESP_USE_STRLEN);
@@ -1099,6 +1257,54 @@ static esp_err_t handler_gen1_status_get(httpd_req_t *req)
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, buf, len);
     free(buf);
+    return ESP_OK;
+}
+
+static esp_err_t handler_gen1_emeter_get(httpd_req_t *req)
+{
+    int idx = -1;
+    if (strcmp(req->uri, "/emeter/0") == 0) idx = 0;
+    else if (strcmp(req->uri, "/emeter/1") == 0) idx = 1;
+    else if (strcmp(req->uri, "/emeter/2") == 0) idx = 2;
+    if (idx < 0) {
+        httpd_resp_send_404(req);
+        return ESP_OK;
+    }
+
+    shelly_data_snapshot_t snap;
+    int64_t now_ms = esp_timer_get_time() / 1000LL;
+    bool fresh = data_store_get_shelly_snapshot(&snap) && snap.shelly_valid &&
+                 (now_ms >= snap.shelly_last_update_ms) &&
+                 ((now_ms - snap.shelly_last_update_ms) <= 10000LL);
+    if (!fresh) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_send(req, "{\"is_valid\":false,\"error\":\"Sensor data unavailable\"}", HTTPD_RESP_USE_STRLEN);
+        return ESP_OK;
+    }
+
+    float pwr = 0, pf = 0, curr = 0, volt = 0;
+    double tot = 0, ret = 0;
+    if (idx == 0) {
+        pwr = snap.a_act_power; pf = snap.a_pf; curr = snap.a_current; volt = snap.a_voltage;
+        tot = snap.a_total_wh; ret = snap.a_total_ret_wh;
+    } else if (idx == 1) {
+        pwr = snap.b_act_power; pf = snap.b_pf; curr = snap.b_current; volt = snap.b_voltage;
+        tot = snap.b_total_wh; ret = snap.b_total_ret_wh;
+    } else {
+        pwr = snap.c_act_power; pf = snap.c_pf; curr = snap.c_current; volt = snap.c_voltage;
+        tot = snap.c_total_wh; ret = snap.c_total_ret_wh;
+    }
+
+    char buf[256];
+    int len = snprintf(buf, sizeof(buf),
+        "{\"power\":%.2f,\"pf\":%.2f,\"current\":%.2f,\"voltage\":%.2f,"
+        "\"is_valid\":true,\"total\":%.2f,\"total_returned\":%.2f}",
+        pwr, pf, curr, volt, tot, ret);
+    if (len >= (int)sizeof(buf)) len = sizeof(buf) - 1;
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, buf, len);
     return ESP_OK;
 }
 
@@ -1278,6 +1484,7 @@ static const httpd_uri_t uri_cfg_get = { .uri = "/config", .method = HTTP_GET, .
 static const httpd_uri_t uri_cfg_post = { .uri = "/config", .method = HTTP_POST, .handler = handler_config_post };
 static const httpd_uri_t uri_ota_post = { .uri = "/update", .method = HTTP_POST, .handler = handler_update_post };
 static const httpd_uri_t uri_status_get = { .uri = "/api/status", .method = HTTP_GET, .handler = handler_api_status_get };
+static const httpd_uri_t uri_api_cfg_get = { .uri = "/api/config", .method = HTTP_GET, .handler = handler_api_config_get };
 static const httpd_uri_t uri_writes_get = { .uri = "/api/writes", .method = HTTP_GET, .handler = handler_api_writes_get };
 static const httpd_uri_t uri_reset_post = { .uri = "/api/reset", .method = HTTP_POST, .handler = handler_api_reset_post };
 static const httpd_uri_t uri_shelly = { .uri = "/shelly", .method = HTTP_GET, .handler = handler_shelly_device_info_get };
@@ -1290,6 +1497,9 @@ static const httpd_uri_t uri_rpc_emd = { .uri = "/rpc/EMData.GetStatus", .method
 static const httpd_uri_t uri_rpc_shs = { .uri = "/rpc/Shelly.GetStatus", .method = HTTP_GET, .handler = handler_shelly_get_status_get };
 static const httpd_uri_t uri_rpc_post = { .uri = "/rpc", .method = HTTP_POST, .handler = handler_rpc_post };
 static const httpd_uri_t uri_gen1_status = { .uri = "/status", .method = HTTP_GET, .handler = handler_gen1_status_get };
+static const httpd_uri_t uri_gen1_em0    = { .uri = "/emeter/0", .method = HTTP_GET, .handler = handler_gen1_emeter_get };
+static const httpd_uri_t uri_gen1_em1    = { .uri = "/emeter/1", .method = HTTP_GET, .handler = handler_gen1_emeter_get };
+static const httpd_uri_t uri_gen1_em2    = { .uri = "/emeter/2", .method = HTTP_GET, .handler = handler_gen1_emeter_get };
 static const httpd_uri_t uri_gen1_settings = { .uri = "/settings", .method = HTTP_GET, .handler = handler_gen1_settings_get };
 
 esp_err_t http_server_start(void)
@@ -1302,7 +1512,7 @@ esp_err_t http_server_start(void)
     config.lru_purge_enable = true;
     config.recv_wait_timeout = 5;
     config.send_wait_timeout = 5;
-    config.max_uri_handlers = 24;
+    config.max_uri_handlers = 28;
     config.stack_size = 10240;
     config.uri_match_fn = httpd_uri_match_wildcard;
 
@@ -1317,6 +1527,7 @@ esp_err_t http_server_start(void)
     httpd_register_uri_handler(server, &uri_cfg_post);
     httpd_register_uri_handler(server, &uri_ota_post);
     httpd_register_uri_handler(server, &uri_status_get);
+    httpd_register_uri_handler(server, &uri_api_cfg_get);
     httpd_register_uri_handler(server, &uri_writes_get);
     httpd_register_uri_handler(server, &uri_reset_post);
     httpd_register_uri_handler(server, &uri_shelly);
@@ -1329,6 +1540,9 @@ esp_err_t http_server_start(void)
     httpd_register_uri_handler(server, &uri_rpc_shs);
     httpd_register_uri_handler(server, &uri_rpc_post);
     httpd_register_uri_handler(server, &uri_gen1_status);
+    httpd_register_uri_handler(server, &uri_gen1_em0);
+    httpd_register_uri_handler(server, &uri_gen1_em1);
+    httpd_register_uri_handler(server, &uri_gen1_em2);
     httpd_register_uri_handler(server, &uri_gen1_settings);
 
     ESP_LOGI(TAG, "HTTP server started on port %d (Auth & CSRF enabled)", config.server_port);

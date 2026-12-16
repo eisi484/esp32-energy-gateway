@@ -10,6 +10,7 @@
 #include "data_store.h"
 #include "eth_init.h"
 #include "shelly_client.h"
+#include "hichi_sml.h"
 #include "shelly_udp_server.h"
 #include "http_server.h"
 #include "modbus_proxy.h"
@@ -54,8 +55,12 @@ void app_main(void) {
     /* 4. Start HTTP server (config portal + Shelly API + OTA) */
     ESP_ERROR_CHECK(http_server_start());
 
-    /* 5. Start Shelly 3 EM poller */
-    shelly_client_start();
+    /* 5. Start meter source: Hichi IR (SML) or Shelly 3 EM poller */
+    if (g_cfg.hichi_enabled) {
+        hichi_sml_start();
+    } else {
+        shelly_client_start();
+    }
 
     /* 6. Start Shelly Pro 3EM UDP server (for Marstek Venus E) */
     shelly_udp_server_start();
@@ -66,8 +71,8 @@ void app_main(void) {
     /* 8. Start embedded MQTT v3.1.1 Broker (for Shelly 3 EM push) */
     mqtt_broker_start();
 
-    /* 9. Start OTA confirmation timer (30s delay) */
-    TimerHandle_t ota_timer = xTimerCreate("ota_confirm", pdMS_TO_TICKS(30000),
+    /* 9. Start OTA confirmation timer (120s delay) */
+    TimerHandle_t ota_timer = xTimerCreate("ota_confirm", pdMS_TO_TICKS(120000),
                                            pdFALSE, NULL, ota_confirm_timer_cb);
     if (ota_timer) {
         xTimerStart(ota_timer, 0);
