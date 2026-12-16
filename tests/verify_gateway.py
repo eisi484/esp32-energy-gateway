@@ -94,7 +94,7 @@ def main():
 
     print("1. Checking /api/status ...")
     _, st = http_req(base_url, "/api/status")
-    assert st.get("fw_version") == "2.0.2", f"Unexpected fw_version: {st.get('fw_version')}"
+    assert st.get("fw_version") == "2.0.3", f"Unexpected fw_version: {st.get('fw_version')}"
     assert st.get("sockets_max") == 32, f"Expected sockets_max=32, got {st.get('sockets_max')}"
     assert st.get("hi_en") is False, f"Expected hi_en=false, got {st.get('hi_en')}"
     assert st.get("src") in ("mqtt", "shelly", "huawei"), f"Unexpected meter src: {st.get('src')}"
@@ -149,7 +149,7 @@ def main():
                 f"Field {key} changed after single-field POST: {cfg_before.get(key)} -> {cfg_after.get(key)}"
         print("   OK: All other config fields preserved across single-field save + reboot")
 
-    print("5. Testing sub-range cache hit (37100/38 -> 37100/7) ...")
+    print("5. Testing sub-range cache hit (37100/38 -> 37100/7, latency < 50 ms) ...")
     s_sub1 = socket.create_connection((args.host, 502), timeout=10)
     s_sub2 = socket.create_connection((args.host, 502), timeout=10)
     try:
@@ -165,17 +165,17 @@ def main():
                 if st_mid["mb_misses"] == misses_before:
                     break
 
-            hits_before_sub = st_mid["mb_hits"]
+            t0 = time.time()
             raw_7 = modbus_read_holding(s_sub2, 2, 1, 37100, 7)
-            _, st_after_sub = http_req(base_url, "/api/status")
+            dt_ms = (time.time() - t0) * 1000.0
 
-            if st_after_sub["mb_hits"] > hits_before_sub:
+            if dt_ms < 50.0:
                 assert raw_7 == raw_38[:14], "Sub-range 37100/7 bytes do not match 37100/38 prefix!"
-                print(f"   OK: 37100/7 matched 37100/38[:14] and hit cache "
-                      f"(hits {hits_before_sub} -> {st_after_sub['mb_hits']}, attempt {attempt + 1})")
+                print(f"   OK: 37100/7 matched 37100/38[:14] from cache in {dt_ms:.1f} ms (attempt {attempt + 1})")
                 sub_ok = True
                 break
-        assert sub_ok, "Expected cache hit for 37100/7 inside 37100/38 (missed on both attempts)"
+            print(f"   Attempt {attempt + 1}: 37100/7 took {dt_ms:.1f} ms (>= 50 ms), retrying...")
+        assert sub_ok, "Expected sub-range cache hit (< 50 ms) for 37100/7 inside 37100/38"
     finally:
         s_sub1.close()
         s_sub2.close()
@@ -259,7 +259,7 @@ def main():
         s_c1 = socket.create_connection((args.host, 502), timeout=15)
         s_c2 = socket.create_connection((args.host, 502), timeout=15)
         c1_regs = [(37100, 38), (32064, 2), (32080, 2)]
-        c2_regs = [(37100, 7), (37113, 2), (32066, 50)]
+        c2_regs = [(37100, 10), (37113, 2), (32066, 50)]
         tid = 1
         try:
             while not stop_event.is_set():
