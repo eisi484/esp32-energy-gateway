@@ -18,8 +18,10 @@ import base64
 import http.client
 import json
 import socket
+import statistics
 import struct
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -163,83 +165,152 @@ def main():
         s_sub1.close()
         s_sub2.close()
 
-    print(f"6. Running {args.modbus_minutes:.1f}-minute load test "
-          f"(4 HTTP Keep-Alive + 2 Modbus + new HTTP every 5s) ...")
+    print(f"6. Running {args.modbus_minutes:.1f}-minute threaded load test "
+          f"(4 HTTP Keep-Alive @1s + 2 Modbus + new HTTP @5s) ...")
     _, st_start = http_req(base_url, "/api/status")
     rst_before = st_start["reset_count"]
     uptime_before = st_start["uptime"]
 
-    # 4 parallel Keep-Alive HTTP connections (like evcc shelly-3em)
-    ka_paths = ["/status", "/emeter/0", "/emeter/1", "/emeter/2"]
-    ka_conns = [http.client.HTTPConnection(args.host, 80, timeout=10) for _ in ka_paths]
-    ka_reconnects = [0, 0, 0, 0]
+    stop_event = threading.Event()
+    lock = threading.Lock()
+    errors = []
 
-    # 2 persistent Modbus clients
-    s_c1 = socket.create_connection((args.host, 502), timeout=10)
-    s_c2 = socket.create_connection((args.host, 502), timeout=10)
-    c1_regs = [(37100, 38), (32064, 2), (32080, 2)]
-    c2_regs = [(37100, 10), (37113, 2), (32066, 50)]
-    tid = 1
-    end_t = time.time() + args.modbus_minutes * 60.0
-    last_new_http_t = 0.0
+    ka_paths = ["/status", "/emeter/0", "/emeter/1", "/emeter/2"]
+    ka_total_reconn = [0, 0, 0, 0]
+    ka_unexp_reconn = [0, 0, 0, 0]
+    ka_cycles = 0
+
+    mb_cycles = 0
+    mb_cycle_times = []
+
     new_http_ok = 0
     new_http_fail = 0
     max_sockets_used = st_start.get("sockets_used", 0)
     min_heap = st_start.get("min_free_heap", st_start.get("heap", 0))
-    cycles = 0
-    try:
-        while time.time() < end_t:
-            # Poll 4 Keep-Alive HTTP connections every ~1s
-            for idx, (conn, path) in enumerate(zip(ka_conns, ka_paths)):
+
+    def ka_worker():
+        nonlocal ka_cycles
+        conns = [http.client.HTTPConnection(args.host, 80, timeout=10) for _ in ka_paths]
+        last_req_t = [0.0, 0.0, 0.0, 0.0]
+        try:
+            while not stop_event.is_set():
+                t0 = time.time()
+                for idx, path in enumerate(ka_paths):
+                    if stop_event.is_set():
+                        break
+                    now_r = time.time()
+                    dt_since = (now_r - last_req_t[idx]) if last_req_t[idx] > 0 else 999.0
+                    try:
+                        conns[idx].request("GET", path, headers={"Connection": "keep-alive"})
+                        resp = conns[idx].getresponse()
+                        resp.read()
+                        assert resp.status == 200, f"Keep-Alive {path} returned {resp.status}"
+                        last_req_t[idx] = time.time()
+                    except Exception:
+                        with lock:
+                            ka_total_reconn[idx] += 1
+                            if dt_since < 4.0:
+                                ka_unexp_reconn[idx] += 1
+                        try:
+                            conns[idx].close()
+                        except Exception:
+                            pass
+                        try:
+                            conns[idx] = http.client.HTTPConnection(args.host, 80, timeout=10)
+                            conns[idx].request("GET", path, headers={"Connection": "keep-alive"})
+                            resp = conns[idx].getresponse()
+                            resp.read()
+                            assert resp.status == 200, f"Keep-Alive reconnect {path} returned {resp.status}"
+                            last_req_t[idx] = time.time()
+                        except Exception as exc:
+                            with lock:
+                                errors.append(f"Keep-Alive {path} failed: {exc}")
+                            stop_event.set()
+                            return
+                with lock:
+                    ka_cycles += 1
+                elapsed = time.time() - t0
+                if elapsed < 1.0:
+                    stop_event.wait(1.0 - elapsed)
+        finally:
+            for c in conns:
                 try:
-                    conn.request("GET", path, headers={"Connection": "keep-alive"})
-                    resp = conn.getresponse()
-                    resp.read()
-                    assert resp.status == 200, f"Keep-Alive {path} returned {resp.status}"
+                    c.close()
                 except Exception:
-                    ka_reconnects[idx] += 1
-                    conn.close()
-                    ka_conns[idx] = http.client.HTTPConnection(args.host, 80, timeout=10)
-                    ka_conns[idx].request("GET", path, headers={"Connection": "keep-alive"})
-                    resp = ka_conns[idx].getresponse()
-                    resp.read()
-                    assert resp.status == 200, f"Keep-Alive reconnect {path} returned {resp.status}"
+                    pass
 
-            # Poll 2 Modbus clients
-            for start, cnt in c1_regs:
-                modbus_read_holding(s_c1, tid, 1, start, cnt)
-                tid = (tid % 65000) + 1
-            for start, cnt in c2_regs:
-                modbus_read_holding(s_c2, tid, 1, start, cnt)
-                tid = (tid % 65000) + 1
-
-            # Every 5s: open a brand-new HTTP connection (like Web-UI)
-            now_t = time.time()
-            if now_t - last_new_http_t >= 5.0:
+    def mb_worker():
+        nonlocal mb_cycles
+        s_c1 = socket.create_connection((args.host, 502), timeout=15)
+        s_c2 = socket.create_connection((args.host, 502), timeout=15)
+        c1_regs = [(37100, 38), (32064, 2), (32080, 2)]
+        c2_regs = [(37100, 10), (37113, 2), (32066, 50)]
+        tid = 1
+        try:
+            while not stop_event.is_set():
+                t0 = time.time()
                 try:
-                    c_new = http.client.HTTPConnection(args.host, 80, timeout=10)
-                    c_new.request("GET", "/api/status", headers={"Connection": "close"})
-                    r_new = c_new.getresponse()
-                    body_new = json.loads(r_new.read().decode("utf-8"))
-                    c_new.close()
-                    assert r_new.status == 200 and body_new.get("eth"), "New HTTP connection invalid status!"
+                    for start, cnt in c1_regs:
+                        modbus_read_holding(s_c1, tid, 1, start, cnt)
+                        tid = (tid % 65000) + 1
+                    for start, cnt in c2_regs:
+                        modbus_read_holding(s_c2, tid, 1, start, cnt)
+                        tid = (tid % 65000) + 1
+                except Exception as exc:
+                    with lock:
+                        errors.append(f"Modbus error at cycle {mb_cycles}: {exc}")
+                    stop_event.set()
+                    return
+                dt = time.time() - t0
+                with lock:
+                    mb_cycles += 1
+                    mb_cycle_times.append(dt)
+                stop_event.wait(1.0)
+        finally:
+            s_c1.close()
+            s_c2.close()
+
+    def new_http_worker():
+        nonlocal new_http_ok, new_http_fail, max_sockets_used, min_heap
+        while not stop_event.is_set():
+            try:
+                c_new = http.client.HTTPConnection(args.host, 80, timeout=10)
+                c_new.request("GET", "/api/status", headers={"Connection": "close"})
+                r_new = c_new.getresponse()
+                body_new = json.loads(r_new.read().decode("utf-8"))
+                c_new.close()
+                assert r_new.status == 200 and body_new.get("eth"), "New HTTP connection invalid status!"
+                with lock:
                     new_http_ok += 1
                     max_sockets_used = max(max_sockets_used, body_new.get("sockets_used", 0))
-                    cur_min_heap = body_new.get("min_free_heap", body_new.get("heap", min_heap))
-                    if cur_min_heap > 0:
-                        min_heap = min(min_heap, cur_min_heap)
-                except Exception as exc:
+                    cur_min = body_new.get("min_free_heap", body_new.get("heap", min_heap))
+                    if cur_min > 0:
+                        min_heap = min(min_heap, cur_min)
+            except Exception as exc:
+                with lock:
                     new_http_fail += 1
-                    raise RuntimeError(f"New HTTP connection failed at cycle {cycles}: {exc}") from exc
-                last_new_http_t = now_t
+                    errors.append(f"New HTTP connection failed: {exc}")
+                stop_event.set()
+                return
+            stop_event.wait(5.0)
 
-            cycles += 1
-            time.sleep(1.0)
-    finally:
-        for conn in ka_conns:
-            conn.close()
-        s_c1.close()
-        s_c2.close()
+    threads = [
+        threading.Thread(target=ka_worker, daemon=True),
+        threading.Thread(target=mb_worker, daemon=True),
+        threading.Thread(target=new_http_worker, daemon=True),
+    ]
+    for t in threads:
+        t.start()
+
+    end_t = time.time() + args.modbus_minutes * 60.0
+    while time.time() < end_t and not stop_event.is_set():
+        time.sleep(1.0)
+    stop_event.set()
+    for t in threads:
+        t.join(timeout=15.0)
+
+    if errors:
+        raise RuntimeError("; ".join(errors))
 
     _, st_end = http_req(base_url, "/api/status")
     max_sockets_used = max(max_sockets_used, st_end.get("sockets_used", 0))
@@ -252,13 +323,17 @@ def main():
     assert st_end["uptime"] >= uptime_before, "Uptime went backwards"
     assert st_end["mb_hits"] > st_start["mb_hits"], "Expected mb_hits to increase"
 
-    max_allowed_reconn = max(1, int(args.modbus_minutes))
-    for idx, rc in enumerate(ka_reconnects):
-        assert rc <= max_allowed_reconn, \
-            f"Keep-Alive conn {ka_paths[idx]} reconnected {rc} times (> {max_allowed_reconn}, >1/min)"
+    for idx, unexp in enumerate(ka_unexp_reconn):
+        assert unexp == 0, \
+            f"Keep-Alive conn {ka_paths[idx]} had {unexp} unexpected reconnects (<4s since last req)"
 
-    print(f"   OK: cycles={cycles}, new_http(ok={new_http_ok}, fail={new_http_fail}), "
-          f"ka_reconnects={ka_reconnects}, sockets_max_used={max_sockets_used}/{st_end.get('sockets_max')}, "
+    mb_med = statistics.median(mb_cycle_times) if mb_cycle_times else 0.0
+    mb_max = max(mb_cycle_times) if mb_cycle_times else 0.0
+
+    print(f"   OK: ka_cycles={ka_cycles}, mb_cycles={mb_cycles} (median={mb_med:.2f}s, max={mb_max:.2f}s), "
+          f"new_http(ok={new_http_ok}, fail={new_http_fail}), "
+          f"ka_reconnects(total={ka_total_reconn}, unexpected_<4s={ka_unexp_reconn}), "
+          f"sockets_max_used={max_sockets_used}/{st_end.get('sockets_max')}, "
           f"heap_min={min_heap}, reset_count={rst_before}->{st_end['reset_count']}, "
           f"http_rejected={st_end.get('http_rejected')}, http_purged={st_end.get('http_purged')}, "
           f"mb_rejected={st_end.get('mb_rejected')}")
