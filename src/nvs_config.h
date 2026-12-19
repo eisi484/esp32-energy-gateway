@@ -3,7 +3,7 @@
 #include <stdbool.h>
 #include "esp_err.h"
 
-#define FW_VERSION "2.0.3"
+#define FW_VERSION "2.0.4"
 
 /**
  * @brief Central gateway configuration stored in NVS flash.
