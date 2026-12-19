@@ -611,7 +611,9 @@ static void shelly_udp_task(void *pvParameters)
                     strncpy(g_data.udp_last_proto, "CT002", sizeof(g_data.udp_last_proto) - 1);
                     DATA_UNLOCK();
                 }
-                if (have_snap && snap.shelly_valid) {
+                /* Never answer with outdated power values: the battery would keep regulating on them */
+                if (have_snap && snap.shelly_valid &&
+                    (now_ms - snap.shelly_last_update_ms) <= STALE_THRESHOLD_MS) {
                     int resp_len = handle_ct002_request((const uint8_t *)rx_buf, received,
                                                         (uint8_t *)tx_buf, TX_BUF_SIZE, &snap);
                     if (resp_len > 0) {
