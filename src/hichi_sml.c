@@ -47,6 +47,7 @@
 #define TASK_PRIORITY     5
 #define DEFAULT_VOLT_V    230.0f
 #define DEFAULT_FREQ_HZ   50.0f
+#define POWER_TIMEOUT_MS  10000LL   /* no power value for this long -> meter data invalid */
 
 /* ── OBIS Codes (6-byte standard) ─────────────────────────────────────────── */
 
@@ -328,10 +329,20 @@ static bool sml_walk_element(const uint8_t *buf, size_t end, size_t *pos,
 
 /* ── Store Parsed SML Data into g_data ────────────────────────────────────── */
 
+/* Uptime of the last valid frame that carried energy but no power (meter PIN/InF not set) */
+static int64_t s_last_no_power_ms = -1;
+
 static void store_hichi_data(const hichi_parsed_t *p)
 {
-    if (!p->has_total_power && !p->has_import_wh &&
+    if (!p->has_total_power &&
         !(p->has_p_power[0] && p->has_p_power[1] && p->has_p_power[2])) {
+        if (p->has_import_wh && DATA_LOCK()) {
+            /* Reader works, but there is no power value: never report this as 0 W */
+            s_last_no_power_ms = esp_timer_get_time() / 1000LL;
+            g_data.hichi_last_rx_ms = s_last_no_power_ms;
+            g_data.hichi_rx_frames++;
+            DATA_UNLOCK();
+        }
         return;
     }
 
@@ -416,6 +427,24 @@ static void store_hichi_data(const hichi_parsed_t *p)
     DATA_UNLOCK();
 }
 
+/* Invalidate the meter data when no power value arrived within POWER_TIMEOUT_MS */
+static void check_power_timeout(void)
+{
+    int64_t now_ms = esp_timer_get_time() / 1000LL;
+    if (!DATA_LOCK()) return;
+    if ((now_ms - g_data.shelly_last_update_ms) > POWER_TIMEOUT_MS) {
+        bool no_power = s_last_no_power_ms >= 0 &&
+                        (now_ms - s_last_no_power_ms) <= POWER_TIMEOUT_MS;
+        g_data.shelly_valid        = false;
+        g_data.active_meter_source = METER_SRC_NONE;
+        strlcpy(g_data.sh_err,
+                no_power ? "Zähler sendet keine Leistung, PIN/InF prüfen"
+                         : "Keine Daten vom Lesekopf",
+                sizeof(g_data.sh_err));
+    }
+    DATA_UNLOCK();
+}
+
 static void process_sml_frame(const uint8_t *frame, size_t len)
 {
     if (len < 16) return;
@@ -481,6 +510,7 @@ static void hichi_sml_task(void *arg)
 
     while (1) {
         int n = uart_read_bytes(HICHI_UART_NUM, rx_chunk, sizeof(rx_chunk), pdMS_TO_TICKS(100));
+        check_power_timeout();
         if (n <= 0) continue;
 
         for (int i = 0; i < n; i++) {
