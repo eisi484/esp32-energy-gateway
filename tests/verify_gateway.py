@@ -94,7 +94,7 @@ def main():
 
     print("1. Checking /api/status ...")
     _, st = http_req(base_url, "/api/status")
-    assert st.get("fw_version") == "2.0.3", f"Unexpected fw_version: {st.get('fw_version')}"
+    assert st.get("fw_version") == "2.0.4", f"Unexpected fw_version: {st.get('fw_version')}"
     assert st.get("sockets_max") == 32, f"Expected sockets_max=32, got {st.get('sockets_max')}"
     assert st.get("hi_en") is False, f"Expected hi_en=false, got {st.get('hi_en')}"
     assert st.get("src") in ("mqtt", "shelly", "huawei"), f"Unexpected meter src: {st.get('src')}"
